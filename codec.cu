@@ -66,19 +66,54 @@ extern "C" __global__ void decode(const u* raw,const u* states,const int* off,co
  h* o=out+warp*L*32+lane;
  readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,h v){o[i*32]=v;});
 }
-// Fused path computes a dot product, one row per warp; L=columns/32. BF16 result.
-extern "C" __global__ void fused(const u* raw,const u* states,const int* off,const h* stream,const u* lut,int n,int L,const h* vec,h* results){
+// Decode warps first..first+warps-1 only, into a buffer that starts at the first of them.
+extern "C" __global__ void tile(const u* raw,const u* states,const int* off,const h* stream,const u* lut,h* out,int n,int L,int first,int warps){
  int tid=blockIdx.x*blockDim.x+threadIdx.x,warp=tid/32,lane=tid%32;
- if(warp>=n/(32*L))return;
- float sum=0;
- readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,h v){sum=fmaf(bf(v),bf(vec[32*i+lane]),sum);});
- for(int d=16;d;d>>=1)sum+=__shfl_down_sync(0xffffffff,sum,d);
- if(!lane)results[warp]=tobf(sum);
+ if(warp>=warps)return;
+ h* o=out+warp*L*32+lane;
+ readlane(raw,states,off,stream,lut,n,L,first+warp,lane,[&](int i,h v){o[i*32]=v;});
 }
+// Walk every stream with bounds checks. Counts warps that read past their segment, do not consume it
+// exactly, or end in a state no encoder starts from. Offsets must already be known to be ordered.
+extern "C" __global__ void check(const u* states,const int* off,const h* stream,const u* lut,int n,int L,int length,int* bad){
+ int tid=blockIdx.x*blockDim.x+threadIdx.x,warp=tid/32,lane=tid%32,W=n/(32*L);
+ if(warp>=W)return;
+ u x=states[tid];int k=off[warp],end=warp+1<W?off[warp+1]:length;bool ok=true;
+ for(int i=0;i<L&&ok;i++){
+    u v=lut[x&4095];x=(v>>20)*(x>>12)+((v>>8)&4095);
+    u mask=__ballot_sync(0xffffffff,x<32768);
+    ok=k+__popc(mask)<=end;
+    if(ok&&x<32768)x=(x<<16)|stream[k+__popc(mask&((1u<<lane)-1))];
+    k+=__popc(mask);
+ }
+ u good=__ballot_sync(0xffffffff,ok&&k==end&&x-32768<65536);
+ if(!lane&&good!=0xffffffff)atomicAdd(bad,1);
+}
+// Fused path computes dot products, one row per warp; L=columns/32. BF16 results.
+// Each weight is decoded once and applied to T input vectors: vec is T x columns, results T x rows.
+template<int T> __device__ __forceinline__ void dots(const u* raw,const u* states,const int* off,const h* stream,const u* lut,int n,int L,const h* vec,h* results){
+ int tid=blockIdx.x*blockDim.x+threadIdx.x,warp=tid/32,lane=tid%32,rows=n/(32*L);
+ if(warp>=rows)return;
+ float sum[T];
+ #pragma unroll
+ for(int t=0;t<T;t++)sum[t]=0;
+ readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,h v){
+    #pragma unroll
+    for(int t=0;t<T;t++)sum[t]=fmaf(bf(v),bf(vec[32*(t*L+i)+lane]),sum[t]);
+ });
+ #pragma unroll
+ for(int t=0;t<T;t++){
+    for(int d=16;d;d>>=1)sum[t]+=__shfl_down_sync(0xffffffff,sum[t],d);
+    if(!lane)results[t*rows+warp]=tobf(sum[t]);
+ }
+}
+#define FUSED(T) extern "C" __global__ void fused##T(const u* raw,const u* states,const int* off,const h* stream,const u* lut,int n,int L,const h* vec,h* results){dots<T>(raw,states,off,stream,lut,n,L,vec,results);}
+FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(7) FUSED(8)
 // Embedding rows: 1024 columns, L=32, one warp per requested id.
 extern "C" __global__ void lookup(const u* raw,const u* states,const int* off,const h* stream,const u* lut,const long long* ids,h* out,int n){
- int lane=threadIdx.x;h* o=out+blockIdx.x*1024+lane;
- readlane(raw,states,off,stream,lut,n,32,(int)ids[blockIdx.x],lane,[&](int i,h v){o[i*32]=v;});
+ int lane=threadIdx.x;h* o=out+blockIdx.x*1024+lane;long long id=ids[blockIdx.x];
+ if(id<0||id>=n/1024){for(int i=0;i<32;i++)o[i*32]=0x7fff;return;} // NaN row, not a wild read
+ readlane(raw,states,off,stream,lut,n,32,(int)id,lane,[&](int i,h v){o[i*32]=v;});
 }
 // Original format: [1024 literals][uint32 initial state][byte refill stream].
 extern "C" __global__ void oldencode(const h* w,int n,const u* table,int* counts,const int* off,b* buf,int write){

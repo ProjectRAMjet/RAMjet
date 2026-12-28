@@ -5,8 +5,12 @@
 """
 from model import *
 from transformers import AutoConfig,GenerationConfig
+import hashlib
 from safetensors.torch import save_file
-FORMAT='qwen3-rans-bf16-1'
+FORMAT='qwen3-rans-bf16-2';OLD='qwen3-rans-bf16-1' # old: no checksums or codec description
+# What the kernels in codec.cu decode. A new symbol split gets its own description and kernels.
+CODEC=dict(symbol='bf16 exponent',symbol_bits=8,literal='bf16 sign+mantissa',literal_bits=8,table_log2=12,seeded_literals=2,lanes=32)
+def digest(v):return hashlib.sha256(v.contiguous().view(t.uint8).numpy()).hexdigest()
 def pack(path,mode='fused'):
     """Compress root/model.safetensors one tensor at a time. Every matrix is decoded and compared."""
     cfg=AutoConfig.from_pretrained(root,local_files_only=True);assert cfg.tie_word_embeddings
@@ -24,41 +28,52 @@ def pack(path,mode='fused'):
             info[name]=[*w.shape,p.L];total+=p.bytes;num+=w.numel()
             for k,v in p.parts().items():host[name+'.'+k]=v.cpu()
             del w,p
-    meta=dict(format=FORMAT,mode=mode,matrices=json.dumps(info),config=cfg.to_json_string(use_diff=False),generation=gen.to_json_string())
+    meta=dict(format=FORMAT,mode=mode,matrices=json.dumps(info),config=cfg.to_json_string(use_diff=False),generation=gen.to_json_string(),
+              codec=json.dumps(CODEC),sha256=json.dumps({k:digest(v) for k,v in host.items()}))
     save_file(host,str(path),metadata=meta)
     print('verified',mode,total,'bytes',total*8/num,'bpw')
-def sizes(rows,cols,L):
-    n=rows*cols;assert L>=8 and L%4==0 and n%(32*L)==0
-    return dict(raw=n-2*(n//L),states=n//L,off=n//(32*L),lut=4096)
 def load(path):
-    """Build the model with all tensors in one CUDA allocation. Checks structure, not stream contents: trusted files only."""
-    with safe_open(str(path),framework='pt',device='cpu') as f:
-        meta=f.metadata() or {}
-        if meta.get('format')!=FORMAT:raise ValueError('not a '+FORMAT+' file')
-        pad=lambda b:(b+511)//512*512
-        width={'U8':1,'I16':2,'BF16':2,'I32':4}
-        keys=list(f.keys());bytes_=0
-        for k in keys:
-            s=f.get_slice(k);bytes_+=pad(int(np.prod(s.get_shape()))*width[s.get_dtype()])
-        arena=empty(bytes_,t.uint8);at=0;dev={}
-        for k in keys:
+    """Build the model with all compressed data in one CUDA allocation. Damaged files are rejected:
+    checksums cover every tensor, and each stream is walked with bounds checks before use."""
+    with safe_open(str(path),framework='pt',device='cpu') as f,t.inference_mode(False),t.no_grad():
+        meta=f.metadata() or {};form=meta.get('format')
+        if form not in (FORMAT,OLD):raise ValueError('not a '+FORMAT+' file')
+        if form==FORMAT and json.loads(meta['codec'])!=CODEC:raise ValueError('unsupported codec '+meta['codec'])
+        sums=json.loads(meta['sha256']) if form==FORMAT else None
+        keys=set(f.keys());kinds={'U8':t.uint8,'I16':t.int16,'I32':t.int32}
+        if sums is not None and set(sums)!=keys:raise ValueError('tensor list does not match checksums')
+        def read(k):
             v=f.get_tensor(k)
-            d=arena[at:at+v.nbytes].view(v.dtype).view(v.shape);d.copy_(v);dev[k]=d;at+=pad(v.nbytes)
-    cfg=AutoConfig.for_model(**json.loads(meta['config']))
-    with t.device('meta'):m=AutoModelForCausalLM.from_config(cfg,dtype=t.bfloat16,attn_implementation='sdpa')
-    m.generation_config=GenerationConfig.from_dict(json.loads(meta['generation']))
-    for name,(rows,cols,L) in json.loads(meta['matrices']).items():
-        parts={k:dev.pop(name+'.'+k) for k in PARTS}
-        off=parts['off']
-        if any(parts[k].numel()!=v for k,v in sizes(rows,cols,L).items()) or tuple(m.get_submodule(name).weight.shape)!=(rows,cols) \
-           or int(off[0])!=0 or bool((off.diff()<0).any()) or int(off[-1])>parts['stream'].numel():
-            raise ValueError('inconsistent data for '+name)
-        p=Packed.restore((rows,cols),L,parts)
-        if name=='lm_head':m.model.embed_tokens=Embed(p)
-        m.set_submodule(name,Linear(p,meta['mode']))
-    for k,v in dev.items():
-        mod,leaf=k.rsplit('.',1);setattr(m.get_submodule(mod),leaf,t.nn.Parameter(v,requires_grad=False))
-    m.model.rotary_emb=type(m.model.rotary_emb)(cfg).cuda() # computed, not stored
+            if sums is not None and digest(v)!=sums[k]:raise ValueError('checksum mismatch in '+k)
+            return v
+        def describe():
+            for name,(rows,cols,L) in json.loads(meta['matrices']).items():
+                parts={}
+                for k in PARTS:
+                    s=f.get_slice(name+'.'+k);shape=s.get_shape()
+                    if len(shape)!=1 or s.get_dtype() not in kinds:raise ValueError('bad tensor '+name+'.'+k)
+                    parts[k]=(shape[0],kinds[s.get_dtype()])
+                yield name,(rows,cols),L,parts
+        layout,size=Compressed.plan(describe())
+        cfg=AutoConfig.for_model(**json.loads(meta['config']))
+        with t.device('meta'):m=AutoModelForCausalLM.from_config(cfg,dtype=t.bfloat16,attn_implementation='sdpa')
+        m.generation_config=GenerationConfig.from_dict(json.loads(meta['generation']))
+        linear={n for n,x in m.named_modules() if isinstance(x,t.nn.Linear)}
+        if set(layout)!=linear:raise ValueError('file and model have different matrices')
+        arena=empty(size,t.uint8)
+        for name,e in layout.items():
+            if tuple(m.get_submodule(name).weight.shape)!=tuple(e['shape']):raise ValueError('wrong shape for '+name)
+            for k,v in Compressed.views(e,arena).items():v.copy_(read(name+'.'+k));keys.discard(name+'.'+k)
+        comp=Compressed(layout,arena)
+        for name,p in comp.packs.items():
+            try:p.validate()
+            except ValueError as x:raise ValueError(name+': '+str(x)) from None
+        install(m,comp,meta['mode'])
+        for k in keys:
+            mod,leaf=k.rsplit('.',1);v=read(k)
+            if getattr(m.get_submodule(mod),leaf).shape!=v.shape:raise ValueError('wrong shape for '+k)
+            setattr(m.get_submodule(mod),leaf,t.nn.Parameter(v.cuda(),requires_grad=False))
+        m.model.rotary_emb=type(m.model.rotary_emb)(cfg).cuda() # computed, not stored
     left=[k for k,v in [*m.named_parameters(),*m.named_buffers()] if v.is_meta]
     if left:raise ValueError('missing tensors: '+', '.join(left))
     return m.eval(),meta['mode']

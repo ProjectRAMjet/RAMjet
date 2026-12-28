@@ -1,29 +1,29 @@
 NVIDIA GeForce RTX 4070 Laptop GPU 2.9.0+cu128
 resident MB native 1192.115712
-native step 8.28928 ms 120.64 tok/s peak MB 1234.42
-native prompt 9.27724 ms 13797.21 tok/s peak MB 1219.03
-native step 8.29645 ms 120.53 tok/s peak MB 1234.42
+native step 9.03616 ms 110.67 tok/s peak MB 1234.42
+native prompt 10.00735 ms 12790.6 tok/s peak MB 1219.03
+native step 8.39004 ms 119.19 tok/s peak MB 1234.42
 logits native exact True max diff 0.0 top matches True
 verified fused 814941070 bytes 10.939092927642882 bpw
-resident MB fused 836.627456
-fused step 7.96303 ms 125.58 tok/s peak MB 870.41
-fused prompt 12.73651 ms 10049.85 tok/s peak MB 860.49
-fused step 7.98228 ms 125.28 tok/s peak MB 870.41
+resident MB fused 824.76288
+fused step 8.06229 ms 124.03 tok/s peak MB 858.54
+fused prompt 16.72069 ms 7655.19 tok/s peak MB 848.63
+fused step 9.39273 ms 106.47 tok/s peak MB 858.54
 logits fused exact False max diff 0.15625 top matches True
 verified 64 809689616 bytes 10.868601765243568 bpw
-resident MB 64 825.93536
-64 step 12.37599 ms 80.8 tok/s peak MB 1166.96
-64 prompt 15.88531 ms 8057.76 tok/s peak MB 1152.54
-64 step 12.41047 ms 80.58 tok/s peak MB 1166.96
+resident MB 64 818.70848
+64 step 13.39126 ms 74.68 tok/s peak MB 1159.73
+64 prompt 19.46767 ms 6575.0 tok/s peak MB 1145.31
+64 step 14.56415 ms 68.66 tok/s peak MB 1159.73
 logits 64 exact True max diff 0.0 top matches True
 verified 32 818391870 bytes 10.985413604394036 bpw
-resident MB 32 833.327616
-32 step 12.07624 ms 82.81 tok/s peak MB 1174.35
-32 prompt 16.41144 ms 7799.44 tok/s peak MB 1159.93
-32 step 12.07296 ms 82.83 tok/s peak MB 1174.35
+resident MB 32 827.411456
+32 step 12.75003 ms 78.43 tok/s peak MB 1168.43
+32 prompt 19.14778 ms 6684.85 tok/s peak MB 1154.01
+32 step 14.78287 ms 67.65 tok/s peak MB 1168.43
 logits 32 exact True max diff 0.0 top matches True
 resident MB native 1200.93952
-native step 9.68458 ms 103.26 tok/s peak MB 1234.72
-native prompt 9.7239 ms 13163.44 tok/s peak MB 1219.33
-native step 8.32082 ms 120.18 tok/s peak MB 1234.72
+native step 8.36977 ms 119.48 tok/s peak MB 1234.72
+native prompt 12.31708 ms 10392.07 tok/s peak MB 1219.33
+native step 9.2799 ms 107.76 tok/s peak MB 1234.72
 logits native exact True max diff 0.0 top matches True

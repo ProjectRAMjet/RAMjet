@@ -1,13 +1,13 @@
-native greedy steps/s [29.21666558743031, 30.157876957768874, 30.276501091132744, 28.942841462635702] median 29.68727127259959
+native greedy steps/s [24.966415294352384, 25.91266218314751, 24.178580882697112, 26.03518011880315] median 25.439538738749945
 verified fused 814941070 bytes 10.939092927642882 bpw
 fused 0 first greedy difference (zero based) 48 matched argmax 61 KL 0.001035079243592918 identical False
 fused 1 first greedy difference (zero based) none matched argmax 64 KL 0.0007777654100209475 identical False
 fused 2 first greedy difference (zero based) none matched argmax 64 KL 0.0003273338370490819 identical False
 fused 3 first greedy difference (zero based) none matched argmax 64 KL 0.00035563771962188184 identical False
-fused greedy steps/s [29.347723010441257, 28.97521894377843, 27.980940782421698, 29.681616431424132] median 29.161470977109843
+fused greedy steps/s [21.916358136854814, 24.01415334106582, 23.107797261563473, 22.15089480303946] median 22.629346032301466
 verified 64 809689616 bytes 10.868601765243568 bpw
 64 0 first greedy difference (zero based) none matched argmax 64 KL 0.0 identical True
 64 1 first greedy difference (zero based) none matched argmax 64 KL 0.0 identical True
 64 2 first greedy difference (zero based) none matched argmax 64 KL 0.0 identical True
 64 3 first greedy difference (zero based) none matched argmax 64 KL 0.0 identical True
-64 greedy steps/s [22.04756417537332, 22.151714392463024, 21.835818460305052, 22.25419640308376] median 22.099639283918172
+64 greedy steps/s [20.035512319759555, 21.207857750741518, 21.815475706485195, 22.513658402848414] median 21.511666728613356

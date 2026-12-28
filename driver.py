@@ -4,9 +4,17 @@ started=Path.cwd() # relative command-line paths refer to this
 os.chdir(Path(__file__).parent)
 P=c.c_void_p;I=c.c_int;U=c.c_uint
 t.cuda.init(); t.empty(1,device='cuda')
+DEVICE=t.device('cuda',t.cuda.current_device()) # kernels are loaded for this device only
 drv=c.WinDLL('nvcuda.dll')
 lib=Path(t.__file__).parent/'lib'
 nv=c.WinDLL(str(lib/'nvrtc64_120_0.dll'))
+class Throttling(c.Structure):_fields_=[('version',U),('control',U),('state',U)]
+def full_speed():
+    """Opt this process out of Windows efficiency mode, which slows background Python about 4x and
+    ruins eager timings. Affects this process only."""
+    k=c.WinDLL('kernel32');k.GetCurrentProcess.restype=P;s=Throttling(1,1,0)
+    k.SetProcessInformation(P(k.GetCurrentProcess()),4,c.byref(s),c.sizeof(s))
+full_speed()
 def check(v):
     if v:raise RuntimeError('CUDA status '+str(v))
 def build(src):
