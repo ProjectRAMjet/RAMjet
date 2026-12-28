@@ -1,0 +1,10 @@
+load s 9.83 peak MB while loading 816.55
+resident MB file fused 815.793664
+file fused step 8.75539 ms 114.22 tok/s peak MB 858.09
+file fused prompt 12.69389 ms 10083.59 tok/s peak MB 848.18
+file fused step 7.9151 ms 126.34 tok/s peak MB 858.09
+resident MB native 1200.93952
+native step 8.2817 ms 120.75 tok/s peak MB 1234.72
+native prompt 9.29053 ms 13777.47 tok/s peak MB 1219.33
+native step 8.29542 ms 120.55 tok/s peak MB 1234.72
+logits exact False max diff 0.15625 top matches True

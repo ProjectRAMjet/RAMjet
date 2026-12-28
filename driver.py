@@ -1,5 +1,6 @@
 import torch as t,ctypes as c,os,sys,time
 from pathlib import Path
+started=Path.cwd() # relative command-line paths refer to this
 os.chdir(Path(__file__).parent)
 P=c.c_void_p;I=c.c_int;U=c.c_uint
 t.cuda.init(); t.empty(1,device='cuda')
@@ -25,9 +26,16 @@ def build(src):
     return mod
 module=build(Path('codec.cu').read_text())
 funcs={}
-def launch(name,n,threads,*args):
-    if name not in funcs:
-        f=P();check(drv.cuModuleGetFunction(c.byref(f),module,name.encode()));funcs[name]=f
-    values=[P(x.data_ptr()) if isinstance(x,t.Tensor) else I(x) for x in args]
-    params=(P*len(args))(*(c.addressof(v) for v in values))
-    check(drv.cuLaunchKernel(funcs[name],(n+threads-1)//threads,1,1,threads,1,1,0,P(t.cuda.current_stream().cuda_stream),params,None))
+class Call:
+    """Prebuilt kernel launch. Tensors and None are pointers, ints are 32-bit.
+    Pass P() for a pointer that changes per call and set its .value before calling.
+    Keep the tensors alive, and do not share one Call between threads."""
+    def __init__(self,name,n,threads,*args):
+        if name not in funcs:
+            f=P();check(drv.cuModuleGetFunction(c.byref(f),module,name.encode()));funcs[name]=f
+        self.f=funcs[name];self.blocks=(n+threads-1)//threads;self.threads=threads
+        self.values=[x if isinstance(x,P) else P(x.data_ptr()) if isinstance(x,t.Tensor) else P() if x is None else I(x) for x in args]
+        self.params=(P*len(args))(*(c.addressof(v) for v in self.values))
+    def __call__(self):
+        check(drv.cuLaunchKernel(self.f,self.blocks,1,1,self.threads,1,1,0,P(t.cuda.current_stream().cuda_stream),self.params,None))
+def launch(name,n,threads,*args):Call(name,n,threads,*args)()

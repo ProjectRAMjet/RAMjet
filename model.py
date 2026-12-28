@@ -12,18 +12,16 @@ class Linear(t.nn.Module):
 class Embed(t.nn.Module):
     def __init__(self,p):super().__init__();self.p=p
     def forward(self,ids):
-        p=self.p;out=empty((*ids.shape,1024),t.bfloat16)
-        launch('lookup',ids.numel()*32,32,p.raw,p.states,p.off,p.stream,p.lut,ids.contiguous(),out)
-        return out
+        return self.p.rows(ids)
 def model():
     return AutoModelForCausalLM.from_pretrained(root,dtype=t.bfloat16,local_files_only=True,attn_implementation='sdpa').cuda().eval()
+def span(name,cols,mode):return cols//32 if mode=='fused' or name=='lm_head' else int(mode)
 def convert(m,mode):
     total=0;num=0;diff=0
     for name,layer in list(m.named_modules()):
         if not isinstance(layer,t.nn.Linear):continue
         w=layer.weight
-        L=w.shape[1]//32 if mode=='fused' or name=='lm_head' else int(mode)
-        p=Packed(w,L)
+        p=Packed(w,span(name,w.shape[1],mode))
         assert t.equal(w,p.get()),name
         total+=p.bytes;num+=w.numel()
         if name=='lm_head':
@@ -50,10 +48,13 @@ def trial(m,tokens,mode):
         ms=bench(fn,5)
         print(mode,fn.__name__,ms,'ms',round((1 if fn==step else 128)*1000/ms,2),'tok/s','peak MB',round(t.cuda.max_memory_allocated()/1e6,2))
     return out
-def main():
+def sample():
     tok=AutoTokenizer.from_pretrained(root,local_files_only=True)
     text=('A wing generates lift by changing the momentum of the air flowing around it. ')*20
     tokens=tok(text,return_tensors='pt').input_ids[:,:128].contiguous().cuda()
+    return tokens
+def main():
+    tokens=sample()
     for mode in ['native','fused','64','32','native']:
         m=model()
         if mode!='native':convert(m,mode)

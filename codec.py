@@ -18,36 +18,54 @@ def table(w):
     enc=(f<<16)+(f.cumsum()-f)
     dec=np.concatenate([(int(n)<<20)+(np.arange(n,dtype=np.int64)<<8)+i for i,n in enumerate(f) if n])
     return [t.tensor(x.astype(np.int32),device='cuda') for x in [enc,dec]]
+PARTS=['raw','states','off','stream','lut']
 class Packed:
+    """L=0: legacy format. L>0: warp-interleaved format, see codec.cu."""
     def __init__(self,w,L):
         assert w.dtype==t.bfloat16 and w.is_contiguous()
-        self.shape=w.shape;self.n=n=w.numel();self.L=L
-        enc,self.lut=table(w)
-        assert n%(32*L if L else 1024)==0
-        count=empty(n//(32*L if L else 1024))
-        self.off=empty(count.numel())
-        self.raw=self.states=self.stream=0
+        n=w.numel();span=32*L if L else 1024
+        assert n%span==0 and (L==0 or L>=8 and L%4==0)
+        enc,lut=table(w);count=empty(n//span);off=raw=states=stream=None
         for flag in [0,1]:
-            if L:launch('encode',n//L,128,w,n,L,enc,count,self.off,self.stream,self.states,self.raw,flag)
-            else:launch('oldencode',n//1024,128,w,n,enc,count,self.off,self.raw,flag)
+            if L:launch('encode',n//L,128,w,n,L,enc,count,off,stream,states,raw,flag)
+            else:launch('oldencode',n//1024,128,w,n,enc,count,off,raw,flag)
             if not flag:
-                ends=count.cumsum(0,dtype=t.int32);self.off=ends-count
+                ends=count.cumsum(0,dtype=t.int32);off=ends-count
                 length=int(ends[-1])
                 if L:
-                    self.raw=empty(n,t.uint8);self.states=empty(n//L);self.stream=empty(max(length,1),t.int16)
-                else:self.raw=empty(length,t.uint8)
-        self.bytes=sum(v.nbytes for v in vars(self).values() if isinstance(v,t.Tensor))
+                    raw=empty(n-2*(n//L),t.uint8);states=empty(n//L);stream=empty(max(length,1),t.int16)
+                else:raw=empty(length,t.uint8)
+        self.attach(w.shape,L,dict(raw=raw,states=states,off=off,stream=stream,lut=lut))
+    @classmethod
+    def restore(cls,shape,L,parts):
+        """Wrap already compressed CUDA tensors, without encoding."""
+        p=cls.__new__(cls);p.attach(t.Size(shape),L,parts);return p
+    def attach(self,shape,L,parts):
+        self.shape=shape;self.n=n=shape.numel();self.L=L
+        for k in PARTS:setattr(self,k,parts[k])
+        self.bytes=sum(v.nbytes for v in self.parts().values())
+        self.call=None
+        if L and L*32==shape[1]:
+            self.x=P();self.y=P()
+            self.call=Call('fused',n//L,128,self.raw,self.states,self.off,self.stream,self.lut,n,L,self.x,self.y)
+    def parts(self):return {k:getattr(self,k) for k in PARTS if getattr(self,k) is not None}
     def get(self,out=None,x=None):
         n=self.n;L=self.L
         if x is None:
             if out is None:out=empty(self.shape,t.bfloat16)
-            if L:launch('decode',n//L,128,self.raw,self.states,self.off,self.stream,self.lut,out,n,L,0,0)
+            if L:launch('decode',n//L,128,self.raw,self.states,self.off,self.stream,self.lut,out,n,L)
             else:launch('olddecode',n//1024,128,self.raw,self.off,self.lut,out,n)
             return out
-        assert L*32==self.shape[1] and x.dtype==t.bfloat16 and x.numel()==L*32 and x.is_contiguous()
-        y=empty(self.shape[0],t.float32)
-        launch('fused',n//L,128,self.raw,self.states,self.off,self.stream,self.lut,0,n,L,x,y)
-        return y.bfloat16()
+        assert self.call and x.dtype==t.bfloat16 and x.numel()==L*32 and x.is_contiguous()
+        y=empty(self.shape[0],t.bfloat16)
+        self.x.value=x.data_ptr();self.y.value=y.data_ptr();self.call()
+        return y
+    def rows(self,ids):
+        """Decode selected rows of a 1024-column, L=32 matrix."""
+        assert self.L==32 and self.shape[1]==1024
+        out=empty((*ids.shape,1024),t.bfloat16)
+        launch('lookup',ids.numel()*32,32,self.raw,self.states,self.off,self.stream,self.lut,ids.contiguous(),out,self.n)
+        return out
 def bench(fn,reps=20):
     for _ in range(3):fn()
     g=t.cuda.CUDAGraph()

@@ -1,0 +1,29 @@
+NVIDIA GeForce RTX 4070 Laptop GPU 2.9.0+cu128
+resident MB native 1192.115712
+native step 9.01919 ms 110.87 tok/s peak MB 1234.42
+native prompt 9.1863 ms 13933.79 tok/s peak MB 1219.03
+native step 8.28641 ms 120.68 tok/s peak MB 1234.42
+logits native exact True max diff 0.0 top matches True
+verified fused 844795810 bytes 11.339838192807415 bpw
+resident MB fused 863.907328
+fused step 8.13466 ms 122.93 tok/s peak MB 897.69
+fused prompt 14.36037 ms 8913.42 tok/s peak MB 887.77
+fused step 8.1664 ms 122.45 tok/s peak MB 897.69
+logits fused exact False max diff 0.15625 top matches True
+verified 64 831816228 bytes 11.16561105064122 bpw
+resident MB 64 850.924544
+64 step 14.37757 ms 69.55 tok/s peak MB 1191.95
+64 prompt 17.23884 ms 7425.09 tok/s peak MB 1177.53
+64 step 14.39109 ms 69.49 tok/s peak MB 1191.95
+logits 64 exact True max diff 0.0 top matches True
+verified 32 853401788 bytes 11.455357702795112 bpw
+resident MB 32 872.515072
+32 step 13.86961 ms 72.1 tok/s peak MB 1213.54
+32 prompt 16.6076 ms 7707.31 tok/s peak MB 1199.12
+32 step 13.86353 ms 72.13 tok/s peak MB 1213.54
+logits 32 exact True max diff 0.0 top matches True
+resident MB native 1200.93952
+native step 8.28744 ms 120.66 tok/s peak MB 1234.72
+native prompt 9.20145 ms 13910.85 tok/s peak MB 1219.33
+native step 8.28928 ms 120.64 tok/s peak MB 1234.72
+logits native exact True max diff 0.0 top matches True

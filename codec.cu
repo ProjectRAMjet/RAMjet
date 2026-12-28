@@ -4,16 +4,29 @@ extern "C" __global__ void hist(const h* w,int n,int* out){
   for(int i=blockIdx.x*256+threadIdx.x;i<n;i+=gridDim.x*256)atomicAdd(bin+((w[i]>>7)&255),1u);
   __syncthreads();atomicAdd(out+threadIdx.x,int(bin[threadIdx.x]));
 }
-// Each stream spans L symbols. Lanes in a warp read consecutive BF16 words.
+// Each stream spans L symbols (L%4==0, L>=8). Lanes in a warp read consecutive BF16 words.
+// Literals: 4 per 32-bit lane word, L/4-1 words per lane for all warps, then one 16-bit tail per lane.
+// The tail holds literals L-4 and L-3. The last two (L-2, L-1) seed the initial encoder state, so the
+// decoder recovers them from the state left after the final symbol.
+__device__ u literal(u v){return (v&127)|((v>>8)&128);}
+__device__ h word(u sym,u lit){return ((sym&255)<<7)|(lit&127)|((lit&128)<<8);}
+__device__ float bf(u v){return __uint_as_float(v<<16);}
+// FP32 to BF16, nearest even; same result as torch.
+__device__ h tobf(float f){u z=__float_as_uint(f);return f!=f?0x7fc0:(z+0x7fff+((z>>16)&1))>>16;}
+__device__ const h* tails(const u* raw,int n,int L){return (const h*)(raw+n/(32*L)*(L/4-1)*32);}
 // Two passes count, then emit a compact variable-length sequence of 16-bit refills.
-extern "C" __global__ void encode(const h* w,int n,int L,const u* table,int* count,const int* off,h* stream,u* states,b* raw,int write){
+extern "C" __global__ void encode(const h* w,int n,int L,const u* table,int* count,const int* off,h* stream,u* states,u* raw,int write){
  int tid=blockIdx.x*blockDim.x+threadIdx.x,warp=tid/32,lane=tid%32;
  if(warp>=n/(32*L))return;
- int end=write?off[warp]+count[warp]:0,k=end;u x=32768;
+ int k=write?off[warp]+count[warp]:0,M=L/4-1;u q=0;
+ u x=32768+literal(w[(warp*L+L-2)*32+lane])+(literal(w[(warp*L+L-1)*32+lane])<<8);
  for(int i=L-1;i>=0;i--){
-    int j=(warp*L+i)*32+lane;u v=w[j],sym=(v>>7)&255;
-    if(write)raw[j]=(v&127)|((v>>8)&128);
-    u p=table[sym],f=p>>16,c=p&65535;
+    u v=w[(warp*L+i)*32+lane],p=table[(v>>7)&255],f=p>>16,c=p&65535;
+    if(write&&i<L-2){
+      q=(q<<8)|literal(v);
+      if(i==L-4){((h*)tails(raw,n,L))[tid]=q;q=0;}
+      else if(i%4==0){raw[(warp*M+i/4)*32+lane]=q;q=0;}
+    }
     bool emit=x>=(f<<19);
     u mask=__ballot_sync(0xffffffff,emit);
     k-=__popc(mask);
@@ -22,31 +35,51 @@ extern "C" __global__ void encode(const h* w,int n,int L,const u* table,int* cou
  }
  if(write)states[tid]=x;else if(!lane)count[warp]=-k;
 }
-// Fused path computes a dot product one row per warp; L=columns/32.
-template<bool dot> __device__ void readwarp(const b* raw,const u* states,const int* off,const h* stream,const u* lut,h* out,int n,int L,const h* vec,float* results){
+// Advance one symbol. Returns the LUT entry; its low 8 bits are the exponent.
+__device__ __forceinline__ u step(u& x,int& k,int lane,const h* stream,const u* lut){
+ u v=lut[x&4095];
+ x=(v>>20)*(x>>12)+((v>>8)&4095);
+ u mask=__ballot_sync(0xffffffff,x<32768);
+ if(x<32768)x=(x<<16)|stream[k+__popc(mask&((1u<<lane)-1))];
+ k+=__popc(mask);
+ return v;
+}
+// Decode one lane, passing (symbol index, BF16 bits) to put in order.
+template<class Put> __device__ __forceinline__ void readlane(const u* raw,const u* states,const int* off,const h* stream,const u* lut,int n,int L,int warp,int lane,Put put){
+ u x=states[warp*32+lane];int k=off[warp],M=L/4-1;
+ const u* r=raw+warp*M*32+lane;
+ for(int g=0;g<M;g++,r+=32){
+    u q=*r;
+    #pragma unroll
+    for(int j=0;j<4;j++,q>>=8)put(g*4+j,word(step(x,k,lane,stream,lut),q));
+ }
+ u s[4];
+ #pragma unroll
+ for(int j=0;j<4;j++)s[j]=step(x,k,lane,stream,lut);
+ u q=tails(raw,n,L)[warp*32+lane]|((x-32768)<<16);
+ #pragma unroll
+ for(int j=0;j<4;j++,q>>=8)put(M*4+j,word(s[j],q));
+}
+extern "C" __global__ void decode(const u* raw,const u* states,const int* off,const h* stream,const u* lut,h* out,int n,int L){
  int tid=blockIdx.x*blockDim.x+threadIdx.x,warp=tid/32,lane=tid%32;
  if(warp>=n/(32*L))return;
- u x=states[tid];int k=off[warp];float sum=0;
- #pragma unroll 4
- for(int i=0;i<L;i++){
-    int j=(warp*L+i)*32+lane;
-    u v=lut[x&4095],r=raw[j];
-    x=(v>>20)*(x>>12)+((v>>8)&4095);
-    u mask=__ballot_sync(0xffffffff,x<32768);
-    if(x<32768)x=(x<<16)|stream[k+__popc(mask&((1u<<lane)-1))];
-    k+=__popc(mask);
-    u word=((v&255)<<7)|(r&127)|((r&128)<<8);
-    if(dot) sum=fmaf(__uint_as_float(word<<16),__uint_as_float(u(vec[32*i+lane])<<16),sum);
-    else out[j]=word;
- }
- if(dot){
-    for(int d=16;d;d>>=1)sum+=__shfl_down_sync(0xffffffff,sum,d);
-    if(!lane)results[warp]=sum;
- }
+ h* o=out+warp*L*32+lane;
+ readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,h v){o[i*32]=v;});
 }
-#define ARGS const b* raw,const u* states,const int* off,const h* stream,const u* lut,h* out,int n,int L,const h* vec,float* results
-extern "C" __global__ void decode(ARGS){readwarp<false>(raw,states,off,stream,lut,out,n,L,vec,results);}
-extern "C" __global__ void fused(ARGS){readwarp<true>(raw,states,off,stream,lut,out,n,L,vec,results);}
+// Fused path computes a dot product, one row per warp; L=columns/32. BF16 result.
+extern "C" __global__ void fused(const u* raw,const u* states,const int* off,const h* stream,const u* lut,int n,int L,const h* vec,h* results){
+ int tid=blockIdx.x*blockDim.x+threadIdx.x,warp=tid/32,lane=tid%32;
+ if(warp>=n/(32*L))return;
+ float sum=0;
+ readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,h v){sum=fmaf(bf(v),bf(vec[32*i+lane]),sum);});
+ for(int d=16;d;d>>=1)sum+=__shfl_down_sync(0xffffffff,sum,d);
+ if(!lane)results[warp]=tobf(sum);
+}
+// Embedding rows: 1024 columns, L=32, one warp per requested id.
+extern "C" __global__ void lookup(const u* raw,const u* states,const int* off,const h* stream,const u* lut,const long long* ids,h* out,int n){
+ int lane=threadIdx.x;h* o=out+blockIdx.x*1024+lane;
+ readlane(raw,states,off,stream,lut,n,32,(int)ids[blockIdx.x],lane,[&](int i,h v){o[i*32]=v;});
+}
 // Original format: [1024 literals][uint32 initial state][byte refill stream].
 extern "C" __global__ void oldencode(const h* w,int n,const u* table,int* counts,const int* off,b* buf,int write){
  int tid=blockIdx.x*blockDim.x+threadIdx.x;if(tid>=n/1024)return;
@@ -69,16 +102,5 @@ extern "C" __global__ void olddecode(const b* buf,const int* off,const u* lut,h*
    x=(v>>20)*(x>>12)+((v>>8)&4095);
    while(x<(1<<23))x=(x<<8)|buf[k++];
    out[tid*1024+i]=((v&255)<<7)|(r&127)|((r&128)<<8);
- }
-}
-extern "C" __global__ void lookup(const b* raw,const u* states,const int* off,const h* stream,const u* lut,const long long* ids,h* out){
- int lane=threadIdx.x,warp=ids[blockIdx.x];u x=states[warp*32+lane];int k=off[warp];
- for(int i=0;i<32;i++){
-   int j=i*32+lane;u v=lut[x&4095],r=raw[warp*1024+j];
-   x=(v>>20)*(x>>12)+((v>>8)&4095);
-   u mask=__ballot_sync(0xffffffff,x<32768);
-   if(x<32768)x=(x<<16)|stream[k+__popc(mask&((1u<<lane)-1))];
-   k+=__popc(mask);
-   out[blockIdx.x*1024+j]=((v&255)<<7)|(r&127)|((r&128)<<8);
  }
 }
