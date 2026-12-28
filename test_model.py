@@ -1,4 +1,5 @@
-"""Compressed model as a PyTorch module, and rejection of damaged files. Run: python test_model.py FILE"""
+"""Compressed model as a PyTorch module, and rejection of damaged files. Run: python test_model.py FILE [OLDFILE]
+OLDFILE: the same model in an earlier format; it must load to the same weights."""
 from store import *
 import copy,tempfile
 from safetensors.torch import load_file
@@ -26,8 +27,8 @@ def main(path):
     v=p.rows(t.tensor([5,-1,151936,2**40],device='cuda'));assert not v[0].isnan().any() and v[1:].isnan().all()
     assert t.equal(p.rows(ids.int()),p.rows(ids)) and p.rows(ids[:,:0]).shape==(1,0,1024)
     # damage: a wrong stream word, state, offset or table entry must be caught even without checksums
-    q=n.get_submodule('model.layers.3.mlp.up_proj').p;q.validate()
-    for part,at,to in [('stream',1000,0x1234),('states',5,2**31-1),('states',9,0),('off',7,0),('off',-1,2**31-1),('lut',2000,-1)]:
+    q=n.get_submodule('model.layers.3.mlp.up_proj').p;q.validate();flagged=int((q.off<0).nonzero()[1]);plain=int((q.off>0).nonzero()[1])
+    for part,at,to in [('stream',1000,0x1234),('states',5,2**31-1),('states',9,0),('off',7,0),('off',flagged,int(q.off[flagged])&0x7fffffff),('off',plain,int(q.off[plain])-2**31),('lut',4096,7),('off',-1,2**31-1),('lut',2000,-1)]:
         v=getattr(q,part);old=v[at].clone();v[at]=to
         print('damaged',part,'->',raises(ValueError,q.validate));v[at]=old
     q.validate();del n,p,q;gc.collect();t.cuda.empty_cache()
@@ -38,4 +39,9 @@ def main(path):
     print('ok')
 if __name__=='__main__':
     path=str(started/sys.argv[1])
-    with t.cuda.stream(t.cuda.Stream()),t.no_grad():main(path)
+    with t.cuda.stream(t.cuda.Stream()),t.no_grad():
+        main(path)
+        for old in sys.argv[2:]:
+            a,_=load(path);b,_=load(started/old);ids=sample();t.cuda.empty_cache()
+            for n,p in a.compressed.packs.items():assert t.equal(p.get(),b.compressed.packs[n].get()),n
+            assert t.equal(a(ids).logits,b(ids).logits);print('old file matches:',Path(old).name);del a,b,p;gc.collect()

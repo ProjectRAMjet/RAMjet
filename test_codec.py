@@ -18,8 +18,8 @@ def main():
                 if w.numel()%(32*L if L else 1024):continue
                 p=Packed(w,L);assert same(p.get(),w),(name,shape,L)
                 if L:p.validate()
-                if L==32 and shape[1]==1024:
-                    ids=t.tensor([[0,shape[0]-1,7],[7,1,2]],device='cuda');assert same(p.rows(ids),w[ids]),name
+                if L*32==shape[1]:
+                    ids=t.tensor([[0,shape[0]-1,3],[3,1,2]],device='cuda');assert same(p.rows(ids),w[ids]),name
                 if L*32==shape[1] and name=='normal weights':
                     x=t.randn(shape[1],device='cuda',dtype=t.bfloat16);ref=w.double()@x.double()
                     a=(p.get(x=x).double()-ref).abs().mean();b=((w@x).double()-ref).abs().mean()

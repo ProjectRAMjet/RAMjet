@@ -1,5 +1,5 @@
 from codec import *
-from transformers import AutoModelForCausalLM,AutoTokenizer,DynamicCache
+from transformers import AutoConfig,AutoModelForCausalLM,AutoTokenizer,DynamicCache
 import gc
 class Linear(t.nn.Module):
     def __init__(self,p,mode):
@@ -62,9 +62,16 @@ def install(m,comp,mode):
         if name=='lm_head':m.model.embed_tokens=Embed(p)
         m.set_submodule(name,Linear(p,mode))
     m.compressed=comp
-def model():
-    return AutoModelForCausalLM.from_pretrained(root,dtype=t.bfloat16,local_files_only=True,attn_implementation='sdpa').cuda().eval()
-def span(name,cols,mode):return cols//32 if mode=='fused' or name=='lm_head' else int(mode)
+def shorten(cfg,layers):
+    """Keep only the first layers, to compare models that do not fit whole."""
+    if layers:
+        cfg.num_hidden_layers=layers
+        if getattr(cfg,'layer_types',None):cfg.layer_types=cfg.layer_types[:layers]
+    return cfg
+def model(layers=None):
+    cfg=shorten(AutoConfig.from_pretrained(root,local_files_only=True),layers)
+    return AutoModelForCausalLM.from_pretrained(root,config=cfg,dtype=t.bfloat16,local_files_only=True,attn_implementation='sdpa').cuda().eval()
+def span(name,cols,mode):return cols//32 if mode=='fused' or name=='lm_head' else int(mode) # row lookup needs cols/32
 def convert(m,mode):
     total=0;num=0;packs={}
     with t.inference_mode(False),t.no_grad(): # ordinary tensors, so the model can be updated later
@@ -81,7 +88,6 @@ def convert(m,mode):
             del w,p
         m.model.embed_tokens=None
         install(m,Compressed.gather(packs),mode)
-    assert num==595984384
     print('verified',mode,total,'bytes',total*8/num,'bpw')
 def trial(m,tokens,mode):
     print('resident MB',mode,t.cuda.memory_allocated()/1e6)

@@ -2,9 +2,12 @@
 
     python generate.py FILE [--dfloat11 DIR]      FILE from store.py pack; DIR from the official dfloat11 compressor
 
+For a model too large to run natively: --layers N compares only its first N layers, --no-native runs rANS alone.
+Set RANS_MODEL to the checkpoint folder that FILE was packed from.
+
 Every model gets the same prompts, cache size, stream and step function. Rounds alternate the model order.
-A laptop GPU throttles after some seconds of load, so results depend on temperature. The default measures
-sustained speed; --rest SECONDS idles, then runs once untimed, before each graph run to measure a cooler GPU (one eager
+A laptop GPU throttles after some seconds of load, so results depend on temperature. The default loads
+the GPU for --warm seconds first and measures sustained speed; --rest SECONDS idles, then runs once untimed, before each graph run to measure a cooler GPU (one eager
 round only, as a token check; ignore its times).
   graph GPU    CUDA event time per step while replaying: GPU execution only
   graph wall   host time per step for the same replays, until the GPU is idle
@@ -64,12 +67,13 @@ def dfloat11(path):
     # The package launches on CuPy's current stream. Without this a torch graph would silently omit decoding.
     return m,cupy.cuda.ExternalStream(t.cuda.current_stream().cuda_stream)
 def main():
-    a=argparse.ArgumentParser();a.add_argument('file');a.add_argument('--dfloat11');a.add_argument('--contexts',default='128,512,2048,4096')
-    a.add_argument('--rest',type=float,default=0);a.add_argument('--rounds',type=int,default=9);a=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument('file');a.add_argument('--dfloat11');a.add_argument('--layers',type=int);a.add_argument('--no-native',action='store_true');a.add_argument('--contexts',default='128,512,2048,4096')
+    a.add_argument('--rest',type=float,default=0);a.add_argument('--warm',type=float,default=25);a.add_argument('--rounds',type=int,default=9);a=a.parse_args()
     models={};mb={};ctx=contextlib.nullcontext()
     def add(name,fn):
         gc.collect();t.cuda.empty_cache();b=t.cuda.memory_allocated();m=fn();gc.collect();models[name]=m;mb[name]=(t.cuda.memory_allocated()-b)/1e6
-    add('native',model);add('rans',lambda:load(started/a.file)[0])
+    if not a.no_native:add('native',lambda:model(a.layers))
+    add('rans',lambda:load(started/a.file,a.layers)[0]);base=next(iter(models))
     if a.dfloat11:
         def df():
             nonlocal ctx
@@ -83,6 +87,9 @@ def main():
             for k,m in models.items():
                 gen[k]=Generator(m,ids);gc.collect();b=t.cuda.memory_allocated();t.cuda.reset_peak_memory_stats()
                 gen[k].run(gen[k].step);peak[k]=(t.cuda.max_memory_allocated()-b)/1e6
+            s=time.perf_counter()
+            while not a.rest and time.perf_counter()-s<a.warm:
+                for k in gen:gen[k].run(gen[k].graph.replay)
             mhz={};rows={(k,h):[] for k in gen for h in ('eager','graph')};tokens={}
             for h,rounds in (('graph',a.rounds),('eager',0 if a.rest else min(a.rounds,3))): # apart, so slow eager runs do not idle the GPU
                 for r in range(rounds+1): # first round is warmup
@@ -94,9 +101,9 @@ def main():
                         if r or rounds==0:rows[k,h].append(times);mhz.setdefault((k,h),[]).extend(clocks.since(s0+.1))
             for k in gen:
                 e,g=[np.median(np.array(rows[k,h]),0) for h in ('eager','graph')]
-                same=int((tokens[k,'eager']!=tokens['native','eager']).nonzero()[0]) if not t.equal(tokens[k,'eager'],tokens['native','eager']) else 'none'
-                wins=sum(x[2]<y[2] for x,y in zip(rows[k,'graph'],rows['native','graph']))
-                print(f"context {n:5} {k:9} graph GPU {g[2]:7.3f} ms  wall {g[0]:7.3f}  host {g[1]:6.3f} | SM {statistics.median(mhz[k,'graph'] or [0]):4.0f} MHz | eager wall {e[0]:7.3f} ms  issue {e[1]:7.3f} | tok/s graph {1e3/g[0]:6.1f} eager {1e3/e[0]:5.1f} | scratch MB {peak[k]:6.1f} | GPU rounds beating native {wins}/{a.rounds} | graph=eager tokens {t.equal(tokens[k,'graph'],tokens[k,'eager'])}, first difference from native {same}",flush=True)
+                a0,b0=tokens[k,'eager'],tokens[base,'eager'];same='none' if t.equal(a0,b0) else int((a0!=b0).nonzero()[0])
+                wins=sum(x[2]<y[2] for x,y in zip(rows[k,'graph'],rows[base,'graph']))
+                print(f"context {n:5} {k:9} graph GPU {g[2]:7.3f} ms  wall {g[0]:7.3f}  host {g[1]:6.3f} | SM {statistics.median(mhz[k,'graph'] or [0]):4.0f} MHz | eager wall {e[0]:7.3f} ms  issue {e[1]:7.3f} | tok/s graph {1e3/g[0]:6.1f} eager {1e3/e[0]:5.1f} | scratch MB {peak[k]:6.1f} | GPU rounds beating {base} {wins}/{a.rounds} | graph=eager tokens {t.equal(tokens[k,'graph'],tokens[k,'eager'])}, first difference from {base} {same}",flush=True)
             del gen;gc.collect();t.cuda.empty_cache()
     clocks.p.terminate()
 if __name__=='__main__':

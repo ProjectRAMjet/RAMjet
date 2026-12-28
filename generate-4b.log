@@ -1,0 +1,22 @@
+== Qwen3-4B, first 14 layers
+weights MB {'native': 3626.1, 'rans': 2424.5}
+context   128 native    graph GPU  16.773 ms  wall  16.774  host 12.559 | SM 1718 MHz | eager wall  24.213 ms  issue  23.837 | tok/s graph   59.6 eager  41.3 | scratch MB   10.2 | GPU rounds beating native 0/9 | graph=eager tokens True, first difference from native none
+context   128 rans      graph GPU  14.758 ms  wall  14.759  host 10.797 | SM 1605 MHz | eager wall  19.791 ms  issue  19.429 | tok/s graph   67.8 eager  50.5 | scratch MB   56.8 | GPU rounds beating native 9/9 | graph=eager tokens True, first difference from native 18
+context   512 native    graph GPU  22.470 ms  wall  22.471  host 16.710 | SM 1605 MHz | eager wall  25.301 ms  issue  24.847 | tok/s graph   44.5 eager  39.5 | scratch MB   42.0 | GPU rounds beating native 0/9 | graph=eager tokens True, first difference from native none
+context   512 rans      graph GPU  18.348 ms  wall  18.349  host 13.543 | SM 1605 MHz | eager wall  21.610 ms  issue  21.201 | tok/s graph   54.5 eager  46.3 | scratch MB   77.6 | GPU rounds beating native 9/9 | graph=eager tokens True, first difference from native 43
+context  2048 native    graph GPU  26.988 ms  wall  26.990  host 19.896 | SM 1605 MHz | eager wall  29.325 ms  issue  28.860 | tok/s graph   37.1 eager  34.1 | scratch MB   55.7 | GPU rounds beating native 0/9 | graph=eager tokens True, first difference from native none
+context  2048 rans      graph GPU  22.299 ms  wall  22.300  host 16.462 | SM 1605 MHz | eager wall  24.789 ms  issue  24.417 | tok/s graph   44.8 eager  40.3 | scratch MB   79.7 | GPU rounds beating native 9/9 | graph=eager tokens True, first difference from native none
+== Qwen3-4B, all 36 layers
+weights MB {'rans': 5398.5}
+context   128 rans      graph GPU  39.234 ms  wall  39.235  host 35.109 | SM 1605 MHz | eager wall  46.251 ms  issue  46.201 | tok/s graph   25.5 eager  21.6 | scratch MB   56.8 | GPU rounds beating rans 0/5 | graph=eager tokens True, first difference from rans none
+weights MB {'rans': 5398.5}
+context  2048 rans      graph GPU  52.616 ms  wall  52.618  host 46.991 | SM 1605 MHz | eager wall  58.513 ms  issue  58.306 | tok/s graph   19.0 eager  17.1 | scratch MB   78.5 | GPU rounds beating rans 0/5 | graph=eager tokens True, first difference from rans none
+weights MB {'rans': 5398.5}
+context  4096 rans      graph GPU  67.477 ms  wall  67.479  host 60.331 | SM 1605 MHz | eager wall  75.967 ms  issue  75.443 | tok/s graph   14.8 eager  13.2 | scratch MB   94.2 | GPU rounds beating rans 0/5 | graph=eager tokens True, first difference from rans none
+== Qwen3-4B eager, native limited to the given GPU memory and offloaded by accelerate
+rans GPU MB 5398 modules off GPU []
+rans eager ms per token median 60.8 tok/s 16.4 peak MB 5483 tokens [304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320, 4197, 279, 4024, 1614, 304, 1614, 39556, 14, 568, 576, 1614, 374, 16176, 389, 279, 1852, 821]
+7GiB GPU MB 7246 modules off GPU ['model.layers.32', 'model.layers.33', 'model.layers.34', 'model.layers.35', 'model.norm', 'model.rotary_emb']
+7GiB eager ms per token median 226.4 tok/s 4.4 peak MB 7332 tokens [304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320, 4197, 279, 4024, 1614, 304, 1614, 39556, 14, 568, 576, 1614, 374, 304, 1614, 14, 323, 279]
+6.5GiB GPU MB 6636 modules off GPU ['model.layers.29', 'model.layers.30', 'model.layers.31', 'model.layers.32', 'model.layers.33', 'model.layers.34', 'model.layers.35', 'model.norm', 'model.rotary_emb']
+6.5GiB eager ms per token median 245.8 tok/s 4.1 peak MB 6722 tokens [304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320, 4197, 279, 4024, 1614, 304, 1614, 39556, 14, 568, 576, 1614, 374, 304, 1614, 14, 323, 279]
