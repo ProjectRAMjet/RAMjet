@@ -5,6 +5,48 @@ READ FIRST: from about 75 C this laptop also lowers its MEMORY clock, 8001 to 70
 Plain FP8 reads then fall from 240 to 181 GB/s while the decoder keeps its speed. Timings taken before generate.py
 logged the memory clock can mix these states. The race now compares only samples at equal clocks.
 
+######## Faster rANS kernel: as fast as plain FP8 at 1605/8001 MHz ########
+
+What changed: literals, inputs and scale of a group are requested one group early, the block scale is applied to the sum
+of 8 products instead of to 8 inputs, the 2^60 is added to the BF16 exponents as an integer, and the table holds the
+exponents already in place. Plain FP8 got the same arithmetic, so both still give identical bits. Those bits differ in the
+last place from the kernel before. Infinite or NaN inputs are no longer passed on; Plain.check = True reports them.
+
+== Matrix work of layers 0,7,14,21,28, FP8 with a scale per 128 x 128 block (python fp8.py)
+round trips ok
+core 1605 MHz, memory 8001 MHz
+  plain FP8  0.4206 ms per layer (10-90%: 0.4203-0.4210, 161 samples)    +0.0% vs plain FP8 | 8.002 bits per weight
+  rANS FP8   0.4210 ms per layer (10-90%: 0.4207-0.4214, 161 samples)    +0.1% vs plain FP8 | 6.859 bits per weight
+  rANS E4M4  0.4874 ms per layer (10-90%: 0.4871-0.4878, 161 samples)   +15.9% vs plain FP8 | 7.978 bits per weight
+  BF16       0.8247 ms per layer (10-90%: 0.8245-0.8249, 161 samples)   +96.1% vs plain FP8 | 16.000 bits per weight
+  rANS BF16  0.6424 ms per layer (10-90%: 0.6420-0.6427, 161 samples)   +52.7% vs plain FP8 | 10.736 bits per weight
+
+== Against llama.cpp b13043, official Qwen3-4B-FP8 weights, layers 0,9,18,27,35 (python fp8_llamacpp.py)
+llama.cpp FP8 results against double precision: largest relative error 1.2e-07
+core 1605 MHz, memory 8001 MHz
+  llama.cpp FP8  0.4501 ms per layer (10-90%: 0.4499-0.4506, 458 samples)   +0.0%  224 G weights/s
+  our plain FP8  0.4218 ms per layer (10-90%: 0.4213-0.4225, 459 samples)   -6.3%  239 G weights/s
+  our rANS FP8   0.4210 ms per layer (10-90%: 0.4207-0.4217, 459 samples)   -6.5%  240 G weights/s
+
+== Official checkpoint, whole model (python fp8_model.py FILE rans|plain 128,2048 FOLDER)
+rANS
+context  128  graph GPU 20.66 ms per token, 48.4 tok/s | eager 33.86 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
+context 2048  graph GPU 26.00 ms per token, 38.5 tok/s | eager 30.58 ms | core 1605-1605, memory 8001-8001 MHz | tokens [23, 16, 24, 17, 760, 220, 19, 15] all 8f72b2cd3a30
+plain
+context  128  graph GPU 20.64 ms per token, 48.4 tok/s | eager 32.97 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
+context 2048  graph GPU 26.01 ms per token, 38.4 tok/s | eager 29.89 ms | core 1605-1605, memory 8001-8001 MHz | tokens [23, 16, 24, 17, 760, 220, 19, 15] all 8f72b2cd3a30
+The prompt is README.md repeated, so token digests change whenever README.md does. Compare runs with the same README.
+On the same 2048-token prompt all 576 matrix calls of prefill and two steps gave identical bits in both kernels.
+
+== Where the time went before, us per layer: 451 as used, 410 with five layers in one launch, 410 decoding only from L2 cache.
+Start-up and wind-down of launches cost rANS 41 us per layer and plain FP8 17 us, because every group waited for its reads.
+== Tried, no gain: one table for the whole model, 64 or 256 threads per block (all within 0.2%), stream words kept in
+registers (+4% to +7% against plain), touching the stream ahead, other K (o_proj 1 or 4, down_proj 1, stacked 2).
+== Sign and mantissa, 18 layers of the official checkpoint, bits per weight: sign 1.000, mantissa given exponent 2.939.
+Coding them could save at most 0.061 bits (0.9%) and would double the symbols to decode, so they stay raw.
+
+######## Before the faster kernel ########
+
 == Matrix work of layers 0,7,14,21,28, FP8 with a scale per 128 x 128 block (python fp8.py)
 core 1605 MHz, memory 8001 MHz
   plain FP8  0.4208 ms per layer (10-90%: 0.4206-0.4212, 135 samples)    +0.0% vs plain FP8 | 8.002 bits per weight

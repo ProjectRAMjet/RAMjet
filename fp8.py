@@ -20,19 +20,25 @@ def quantize_blocks(w):
     r,c_=w.shape;w=w.float();s=w.abs().view(r//128,128,c_//128,128).amax((1,3))/448;s[s==0]=1;return (w/spread(s)).to(t.float8_e4m3fn).view(t.uint8),s
 def spread(s):return s.repeat_interleave(128,0).repeat_interleave(128,1)
 def values(q,s):return q.view(t.float8_e4m3fn).float().mul_(s[:,None] if s.dim()==1 else spread(s)) # FP8 to FP32
+def packed(lut):
+    """Decoder table of codec.tables rearranged as fp8.cu wants it."""
+    v=lut.long()&0xffffffff;f=v>>20;n=(f&31)<<27|f>>5|((v>>8)&4095)<<11|(v&15)<<7|((v>>4)&15)<<23;return (n-((n>>31)<<32)).int()
 class Plain:
-    """x is one BF16 vector; returns one BF16 vector."""
+    """x is one BF16 vector; returns one BF16 vector. Set check to reject infinite and NaN inputs, which the kernels hide."""
+    check=False
     def __init__(s,q,scale,K=1):
         s.rows,s.cols=q.shape;s.K=K;s.G=s.cols//256//K;assert s.cols==256*s.G*K and K in (1,2,4)
         s.warps=s.rows*K;s.scale=scale;s.b='' if scale.dim()==1 else 'b';assert scale.shape==((s.rows,) if not s.b else (s.rows//128,s.cols//128)) and scale.dtype==t.float32
         s.x=P();s.y=P();s.setup(q)
     def setup(s,q):s.q=q;s.bytes=q.nbytes;s.call=Kernel('fplain'+s.b,s.warps*32,128,q,s.warps,s.G,s.K,s.scale,s.x,s.y)
-    def __call__(s,x):y=empty(s.rows,t.bfloat16);s.x.value=x.data_ptr();s.y.value=y.data_ptr();s.call();return y
+    def __call__(s,x):
+        if s.check and not bool((x.abs()<2.**68).all()):raise ValueError('inputs must be finite and below 2^68')
+        y=empty(s.rows,t.bfloat16);s.x.value=x.data_ptr();s.y.value=y.data_ptr();s.call();return y
 class Coded(Plain):
     def __init__(s,q,scale,K=1,bits=64):s.bits=bits;super().__init__(q,scale,K)
     def setup(s,q):
         W=s.warps;G=s.G;big=s.bits==64;h=empty(256).zero_();Kernel('fhist',256*1024,256,q,q.numel(),h)()
-        enc,s.lut=tables(normalize(h.cpu().numpy().astype(float)));count=empty(W);e=lambda *a:Kernel('enc%d'%s.bits,W*32,128,q,W,G,enc,count,*a)()
+        enc,lut=tables(normalize(h.cpu().numpy().astype(float)));s.lut=packed(lut);count=empty(W);e=lambda *a:Kernel('enc%d'%s.bits,W*32,128,q,W,G,enc,count,*a)()
         e(None,None,None,None,None,0);end=count.cumsum(0,dtype=t.int32);s.off=end-count
         s.stream=empty(int(end[-1]),t.int32 if big else t.int16);s.states=empty(W*32,t.int64 if big else t.int32);s.raw=empty(W*32*(G-1));s.tail=None if big else empty(W*32,t.int16)
         e(s.off,s.stream,s.states,s.raw,s.tail,1);s.parts=[s.raw,s.tail,s.states,s.off,s.stream,s.lut];s.bytes=sum(v.nbytes for v in s.parts if v is not None)
@@ -74,6 +80,21 @@ def test():
             if cols%(256*K):continue
             a=Plain(q,s,K)(x);assert float((a.double()-exact).abs().max())<=.005*float(exact.abs().max()),(rows,cols,K)
             for bits in (32,64):z=Coded(q,s,K,bits);assert t.equal(z.get(),q) and t.equal(z(x),a),(rows,cols,K,bits)
+    for kind in range(4): # any byte, subnormals only, inputs of very different size, mostly zeros on both sides
+        for rows,cols,K in ((256,2560,2),(256,4096,1),(128,9728,2),(128,1024,4)):
+            q=R(0,256,(rows,cols));s=t.exp(3*t.randn(rows//128,cols//128,device='cuda',generator=g))*1e-3;x=t.randn(cols,device='cuda',generator=g)
+            if kind==1:q=q&0x87
+            if kind==2:x=x*t.exp(6*t.randn(cols,device='cuda',generator=g))
+            if kind==3:q=q*(t.rand(rows,cols,device='cuda',generator=g)<.01);x=x*(t.rand(cols,device='cuda',generator=g)<.3)
+            q=t.where((q&127)==127,q&0x80,q);x=x.bfloat16();w=values(q,s).double();exact=w@x.double();a=Plain(q,s,K)(x)
+            assert bool(((a.double()-exact).abs()<=2**-8*exact.abs()+2**-20*(w.abs()@x.double().abs())).all()),(kind,rows,cols) # BF16 rounding
+            for bits in (32,64):z=Coded(q,s,K,bits);assert t.equal(z.get(),q) and t.equal(z(x),a) and not z(x*0).any(),(kind,rows,cols,bits)
+    z.check=True
+    for bad in (float('nan'),float('inf'),-1e30):
+        y=x.clone();y[3]=bad
+        try:z(y)
+        except ValueError:continue
+        raise AssertionError('accepted an input of %s'%bad)
     w=t.randn(512,2560,device='cuda',generator=g).mul(.03).bfloat16();x=t.randn(2560,device='cuda',dtype=t.bfloat16)
     for k in (3,4,5):
         b,e,s=quantize_to(w,k);mag=(b&127).long()<<(k-3)|e;ef=mag>>k;m=(mag&(2**k-1)).double()
