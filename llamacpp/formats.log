@@ -1,0 +1,34 @@
+What "full precision" .gguf files really hold. Measured 2026-12-28 with contents.py: 2 to 4 matrices per file, a
+slice of about 1 MB from the middle of each. A sample, not a proof about whole files.
+
+== Formats offered by the 1982 most downloaded GGUF repositories (by file name)
+BF16 31.4%   F16 21.7%   F32 4.7%   FP8 0.5%   F64 0.1%      for comparison: Q8_0 69.1%   Q4_K 77.1%
+
+== What popular files hold (audio and image models mostly left out)
+stored as F32    14 files: 5 BF16 data, 4 F16 precision, 5 true FP32
+stored as F16    16 files: 13 BF16 data, 3 F16 precision
+stored as BF16   24 files: 24 BF16 data
+F32 language models, with 6 more looked at separately: 11 of 11 hold only BF16 data (Llama 3.1, Mistral 7B, Qwen2.5,
+Gemma 2, Phi 3.5, LFM2.5, LFM3, Ministral 3, DeepSeek-R1 distills). F16 precision and true FP32 were embedding, speech and
+audio models, and Qwen's own Qwen2.5 F16 files. Mantissa bits used were always 7, 10 or 23.
+
+== Bits per weight: exponent pairs (entropy) + sign + mantissa bits used
+BF16 data 10.6   F16 precision 13.6   true FP32 26.6      whatever the format of the file
+
+== BF16 files that hold less than BF16
+FP8 data: MiniMax-M2, DeepSeek-R1-0528, DeepSeek-V3.1, Kimi-K2-Instruct, part of DeepSeek-V4.1-Flash (all as BF16 .gguf).
+  Never more than 8 different mantissas in an aligned block of 128 x 128: all 1080 blocks checked in the first four.
+  Coding which of the 8 it is takes 3 bits instead of 7: about 6.6 bits per weight instead of 10.6. Not built.
+4-bit data: Kimi-K2-Thinking, a Gemma 4 QAT finetune. Never more than 4 different mantissas in 32 weights: all 135168
+  groups checked in Kimi-K2-Thinking. Probably 4 to 5 bits per weight. Not measured, not built.
+
+== The plugin against normal llama.cpp, tokens per second and GPU memory, same text every time
+Qwen3-0.6B, fits either way           normal           plugin           stored bits per weight
+F32 holding BF16 data                 90  2885 MB      167  1407 MB     10.96
+F32 holding F16 precision (noise)     90  2885 MB      134  1615 MB     13.96
+F32, true FP32 (noise)                90  2885 MB       92  2543 MB     26.96
+F16 holding BF16 data                157  1749 MB      168  1401 MB     10.96
+F16, full precision (noise)          157  1749 MB      134  1609 MB     13.96
+BF16                                 158  1749 MB      168  1401 MB     10.96
+Qwen3-4B, automatic settings
+F32 holding BF16 data (16.1 GB)      4.5  11 of 37 layers on the GPU    36.4  all 37    10.76
