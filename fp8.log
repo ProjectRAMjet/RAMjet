@@ -42,6 +42,73 @@ trimmed only 427.9, trimmed and two pairs at once 421.1, also decoding while the
 Whole bytes instead of hex digits: 0.02 bits larger and not faster. Exact bit lengths would save about 0.5 bits more per lane.
 Still above the ideal for coded exponent pairs with raw sign and mantissa: 0.10 of 6.66 bits per weight.
 
+######## Dead ends and limits: GGUF types and the BF16 kernel (test code not in this folder) ########
+
+Conclusion: rANS pays for BF16 and FP8, and should for F16 made from BF16 weights. Q4_K should stay as it is, and probably
+every other type of 4 to 6 bits too. All at core 1605, memory 8001 MHz. The core was no longer locked during the Q4_K
+races, but stayed at 1605 MHz.
+
+== Q4_K, MEASURED. Qwen3-4B layers 0,9,18,35 quantized by llama.cpp b13043 without importance matrix, same bytes for all.
+Two 4-bit codes are one symbol, the last group seeds the states, block scales are stored raw. Exact on 48 cases; rANS and
+our plain Q4_K give identical bits. "own sums": each lane adds its 8 inputs itself instead of reading sums made beforehand.
+431 rounds, 421 at full memory clock, core clock 1605-1605 MHz, median 1605
+  llama.cpp Q4_K          0.2445 ms per layer   413 G weights/s  4.500 bits  time vs llama.cpp +0.0% (10-90%: +0.0 to +0.0)
+  our plain Q4_K          0.2744 ms per layer   368 G weights/s  4.500 bits  time vs llama.cpp +12.2% (10-90%: +11.8 to +13.0)
+  plain, own sums         0.2595 ms per layer   389 G weights/s  4.500 bits  time vs llama.cpp +6.1% (10-90%: +5.8 to +6.7)
+  rANS Q4_K               0.4148 ms per layer   243 G weights/s  4.456 bits  time vs llama.cpp +69.6% (10-90%: +69.1 to +70.4)
+  rANS, own sums          0.4241 ms per layer   238 G weights/s  4.456 bits  time vs llama.cpp +73.4% (10-90%: +73.0 to +73.9)
+  rANS, one warp per row  0.4307 ms per layer   234 G weights/s  4.443 bits  time vs llama.cpp +76.1% (10-90%: +75.7 to +77.0)
+  rANS FP8                0.4101 ms per layer   246 G weights/s  6.753 bits  time vs llama.cpp +67.7% (10-90%: +67.4 to +68.1)
+Decoding without inputs, scales or products, second run:
+ideal: codes 3.858, block scales and mins 0.315 instead of 0.375, bits per weight
+  llama.cpp Q4_K          0.2447 ms per layer   412 G weights/s  4.500 bits  time vs llama.cpp +0.0% (10-90%: +0.0 to +0.0)
+  plain, own sums         0.2599 ms per layer   388 G weights/s  4.500 bits  time vs llama.cpp +6.3% (10-90%: +5.9 to +6.9)
+  rANS Q4_K               0.4141 ms per layer   244 G weights/s  4.456 bits  time vs llama.cpp +69.2% (10-90%: +68.7 to +69.9)
+  decoding only           0.3031 ms per layer   333 G weights/s  4.456 bits  time vs llama.cpp +23.9% (10-90%: +23.6 to +24.2)
+  decoding only, one warp per row 0.3285 ms per layer   307 G weights/s  4.443 bits  time vs llama.cpp +34.2% (10-90%: +33.9 to +34.6)
+  rANS FP8                0.4096 ms per layer   246 G weights/s  6.753 bits  time vs llama.cpp +67.4% (10-90%: +67.1 to +67.8)
+Decoding alone takes longer than all of llama.cpp's kernel, so tuning the products cannot save it. Coding the block scales
+would save another 0.06 bits at most.
+
+== Size of GGUF types, entropy only, no coder written except for Q4_K. 26.8 million weights from 21 matrices of layers
+4,18,31. "Table per scale" picks one of several tables by block scale. "Uniform" is a new format, uniform steps coded by
+entropy, with the same squared error of the weights, which is not the same as equal output quality. A real coder needs about 0.1 bits more.
+type       bits   one table        table per scale   rel. squared error   uniform, same error
+Q8_0      8.500   8.169 (-3.9%)    8.169 (-3.9%)     3.02e-05             7.731 ( -9.0%)
+Q6_K      6.562   6.301 (-4.0%)    6.282 (-4.3%)     3.28e-04             6.024 ( -8.2%)
+Q5_K      5.500   5.301 (-3.6%)    5.275 (-4.1%)     1.35e-03             5.005 ( -9.0%)
+Q4_K      4.500   4.303 (-4.4%)    4.278 (-4.9%)     5.27e-03             4.026 (-10.5%)
+Q4_0      4.500   4.254 (-5.5%)    4.254 (-5.5%)     7.75e-03             3.750 (-16.7%)
+IQ4_XS    4.250   4.149 (-2.4%)    4.149 (-2.4%)     6.07e-03             3.925 ( -7.7%)   block scales counted raw
+Q3_K      3.438   3.307 (-3.8%)    3.307 (-3.8%)     2.35e-02             2.961 (-13.9%)   block scales counted raw
+F16 made from BF16 weights: 10.54 of 16 bits. BF16 with only the exponents coded: 10.61.
+
+== Speed of llama.cpp's kernels on those types, MEASURED, layers 0,9,18,35
+  our rANS BF16        0.6444 ms per layer  10.740 bits   157 G weights/s   210 GB/s (228 samples)
+  BF16 variant below    0.6346 ms per layer  10.740 bits   159 G weights/s   213 GB/s (228 samples)
+  our rANS FP8         0.4104 ms per layer   6.753 bits   246 G weights/s   208 GB/s (228 samples)
+  llama.cpp BF16       0.8173 ms per layer  16.000 bits   123 G weights/s   247 GB/s (228 samples)
+  llama.cpp F16        0.8170 ms per layer  16.000 bits   124 G weights/s   247 GB/s (228 samples)
+  llama.cpp Q8_0       0.4476 ms per layer   8.500 bits   225 G weights/s   240 GB/s (229 samples)
+  llama.cpp Q6_K       0.3490 ms per layer   6.562 bits   289 G weights/s   237 GB/s (229 samples)
+  llama.cpp Q5_K       0.2961 ms per layer   5.500 bits   341 G weights/s   234 GB/s (229 samples)
+  llama.cpp Q4_K       0.2440 ms per layer   4.500 bits   414 G weights/s   233 GB/s (229 samples)
+  llama.cpp IQ4_XS     0.2324 ms per layer   4.250 bits   434 G weights/s   231 GB/s (229 samples)
+ESTIMATE for types without a coder: rANS at the 246 G weights/s of FP8. Q4_K then came out at 243-244. By that, Q6_K would take
+17% longer than in llama.cpp and IQ4_XS 76% longer; Q8_0 about even.
+
+== BF16 kernel, MEASURED: next literals loaded one group ahead, exponents in place in the table, first refill words loaded early
+core 1605 memory 8001 MHz, whole layers 3,12,20,30:
+  native               0.8263 ms per layer (0.8256-0.8270, 236 samples) +27.8%
+  now                  0.6465 ms per layer (0.6460-0.6476, 235 samples) +0.0%
+  same code            0.6505 ms per layer (0.6501-0.6515, 235 samples) +0.6%
+  ahead                0.6460 ms per layer (0.6455-0.6472, 235 samples) -0.1%
+  packed+ahead         0.6397 ms per layer (0.6391-0.6407, 236 samples) -1.0%
+  ahead+window         0.6454 ms per layer (0.6449-0.6465, 236 samples) -0.2%
+  packed+ahead+window  0.6393 ms per layer (0.6388-0.6403, 236 samples) -1.1%
+About 1%, not worth the extra code. A race of one matrix type at a time showed 3.9%: it does not predict whole layers.
+In that race, also loading the inputs ahead made it 5% to 6% slower.
+
 ######## Before that: as fast as plain FP8 at 1605/8001 MHz, whole 64-bit starting states ########
 
 What changed: literals, inputs and scale of a group are requested one group early, the block scale is applied to the sum
