@@ -87,11 +87,12 @@ class Packed:
         if x.device!=DEVICE:raise ValueError('input is on %s, expected %s'%(x.device,DEVICE))
         if x.dtype!=t.bfloat16:raise TypeError('input is %s, expected torch.bfloat16'%x.dtype)
         if x.dim()==0 or x.shape[-1]!=self.shape[1]:raise ValueError('input shape %s does not end in %d'%(tuple(x.shape),self.shape[1]))
+    def fusable(self):return bool(self.L) and self.shape[1]/(32*self.L) in (1,2,4)
     def build(self):
         self.ready();n=self.n;L=self.L
-        if not L or L*32!=self.shape[1]:raise ValueError('fused decoding needs one matrix row per warp (L=columns/32)')
+        if not self.fusable():raise ValueError('fused decoding needs 1, 2 or 4 whole warps per matrix row')
         self.x=P();self.y=P()
-        self.calls={T:Call('fused%d'%T,n//L,128,self.raw,self.states,self.off,self.stream,self.lut,n,L,self.x,self.y) for T in range(1,GROUP+1)}
+        self.calls={T:Call('fused%d'%T,n//L,128,self.raw,self.states,self.off,self.stream,self.lut,n,L,self.shape[1],self.x,self.y) for T in range(1,GROUP+1)}
     def validate(self):
         """Reject data that could make a kernel read out of bounds, and most corrupted streams."""
         n=self.n;L=self.L;self.ready()
@@ -129,18 +130,21 @@ class Packed:
         """F.linear for any input shape, by the cheapest path for its token count."""
         self.ready(x);big=2*self.n>BIG;v=x.reshape(-1,self.shape[1]).contiguous()
         if len(v)<=(FUSED_BIG if big else FUSED_SMALL):y=self.fused(v)
-        elif big:y=self.tiled(v,TILE)
-        else:return F.linear(x,self.get())
+        else:y=self.staged(v)
         return y.view(*x.shape[:-1],-1)
-    def tiled(self,x,tile):
+    def staged(self,x,first=0,last=None):
+        """F.linear on rows first..last-1, decoded to scratch memory; a large range is decoded in tiles."""
+        last=self.shape[0] if last is None else last
+        return self.tiled(x,TILE if 2*(last-first)*self.shape[1]>BIG else last-first,first,last)
+    def tiled(self,x,tile,first=0,last=None):
         """Like F.linear on the whole matrix, but decodes only about tile rows at a time.
         PyTorch's BF16 multiply loses accuracy on matrices under ~1000 rows and on odd row counts, so rows
         are split evenly, without a short leftover, and rounded up to a multiple of 32."""
-        self.ready(x);rows,cols=self.shape;L=self.L;tile=tile_rows(rows,tile)
-        if not L or tile*cols%(32*L):raise ValueError('tiles must hold whole streams')
+        self.ready(x);cols=self.shape[1];L=self.L;rows=(self.shape[0] if last is None else last)-first;tile=tile_rows(rows,tile)
+        if not L or tile*cols%(32*L) or first*cols%(32*L):raise ValueError('tiles must hold whole streams')
         buf=empty((min(tile,rows),cols),t.bfloat16);y=empty((len(x),rows),t.bfloat16)
         for a in range(0,rows,tile):
-            m=min(tile,rows-a);w=a*cols//(32*L)
+            m=min(tile,rows-a);w=(first+a)*cols//(32*L)
             launch('decode',m*cols//L,128,self.raw,self.states,self.off,self.stream,self.lut,buf,self.n,L,w,m*cols//(32*L))
             y[:,a:a+m]=F.linear(x,buf[:m])
         return y

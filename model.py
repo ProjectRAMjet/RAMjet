@@ -7,6 +7,36 @@ class Linear(t.nn.Module):
     def forward(self,x):
         if self.mode=='fused':return self.p.linear(x)
         return F.linear(x,self.p.get()) # 64 and 32 stay bit-exact with native, at full scratch cost
+class Group:
+    """Matrices stacked into one because they multiply the same input: Q/K/V, and the MLP's gate/up. For a few
+    tokens one launch serves all of them: the first member called computes every result, the others pick theirs
+    up if they get the same tensor. Longer inputs decode each member's rows on their own."""
+    def __init__(self,p,rows):
+        self.p=p;self.ends=np.cumsum(rows).tolist();self.starts=[0]+self.ends[:-1];self.x=None;self.left={}
+    def __getstate__(self):return {**self.__dict__,'x':None,'left':{}}
+    def __call__(self,i,x):
+        if x.shape[:-1].numel()>FUSED_BIG:
+            self.p.ready(x);return self.p.staged(x.reshape(-1,x.shape[-1]).contiguous(),self.starts[i],self.ends[i]).view(*x.shape[:-1],-1)
+        if self.x is not x or i not in self.left:
+            y=self.p.linear(x);self.x=x;self.left={j:y[...,a:b] for j,(a,b) in enumerate(zip(self.starts,self.ends))}
+        y=self.left.pop(i)
+        if not self.left:self.x=None
+        return y
+class Member(t.nn.Module):
+    def __init__(self,group,i):super().__init__();self.group=group;self.i=i
+    def forward(self,x):return self.group(self.i,x)
+JOIN=[('self_attn.',['q_proj','k_proj','v_proj']),('mlp.',['gate_proj','up_proj'])]
+def joined(names,mode):
+    """Names of the matrices to store, 'a.b.x+y' for a group, in the order of the first member."""
+    names=list(names);out={}
+    for n in names:
+        head,_,leaf=n.rpartition('.')
+        for at,g in JOIN:
+            if mode=='fused' and leaf in g and (head+'.').endswith(at) and all(head+'.'+x in names for x in g):n=head+'.'+'+'.join(g)
+        out[n]=None
+    return list(out)
+def members(name):
+    head,_,leaf=name.rpartition('.');return [head+'.'+x if head else x for x in leaf.split('+')]
 class Embed(t.nn.Module):
     def __init__(self,p):super().__init__();self.p=p
     def forward(self,ids):
@@ -60,7 +90,10 @@ def install(m,comp,mode):
     """Swap the native matrices for compressed ones. The embedding shares the output matrix."""
     for name,p in comp.packs.items():
         if name=='lm_head':m.model.embed_tokens=Embed(p)
-        m.set_submodule(name,Linear(p,mode))
+        parts=members(name)
+        if len(parts)==1:m.set_submodule(name,Linear(p,mode));continue
+        group=Group(p,[m.get_submodule(n).out_features for n in parts])
+        for i,n in enumerate(parts):m.set_submodule(n,Member(group,i))
     m.compressed=comp
 def shorten(cfg,layers):
     """Keep only the first layers, to compare models that do not fit whole."""
@@ -71,20 +104,26 @@ def shorten(cfg,layers):
 def model(layers=None):
     cfg=shorten(AutoConfig.from_pretrained(root,local_files_only=True),layers)
     return AutoModelForCausalLM.from_pretrained(root,config=cfg,dtype=t.bfloat16,local_files_only=True,attn_implementation='sdpa').cuda().eval()
-def span(name,cols,mode):return cols//32 if mode=='fused' or name=='lm_head' else int(mode) # row lookup needs cols/32
+WARP=2560 # most weights per warp in fused mode; longer rows are shared by 2 or 4 warps. Best on Qwen3-4B
+def span(name,cols,mode):
+    if name=='lm_head':return cols//32 # row lookup needs one row per warp
+    if mode!='fused':return int(mode)
+    k=1
+    while k<4 and cols//k>WARP and cols%(256*k)==0:k*=2
+    return cols//(32*k)
 def convert(m,mode):
     total=0;num=0;packs={}
     with t.inference_mode(False),t.no_grad(): # ordinary tensors, so the model can be updated later
-        for name,layer in list(m.named_modules()):
-            if not isinstance(layer,t.nn.Linear):continue
-            w=layer.weight.data
+        for name in joined((n for n,x in m.named_modules() if isinstance(x,t.nn.Linear)),mode):
+            layers=[m.get_submodule(n) for n in members(name)]
+            w=layers[0].weight.data if len(layers)==1 else t.cat([x.weight.data for x in layers])
             p=Packed(w,span(name,w.shape[1],mode))
             assert t.equal(w,p.get()),name
             total+=p.bytes;num+=w.numel();packs[name]=p
             if name=='lm_head':
                 assert w.data_ptr()==m.model.embed_tokens.weight.data_ptr()
                 assert t.equal(p.rows(t.arange(w.shape[0],device='cuda')),w)
-            layer.weight=None # free the native copy (tied embedding goes in install)
+            for x in layers:x.weight=None # free the native copy (tied embedding goes in install)
             del w,p
         m.model.embed_tokens=None
         install(m,Compressed.gather(packs),mode)

@@ -113,24 +113,32 @@ extern "C" __global__ void check(const u* states,const int* off,const h* stream,
  u good=__ballot_sync(0xffffffff,ok&&k==end&&x-32768<65536&&(any!=0)==(off[warp]<0));
  if(!lane&&good!=0xffffffff)atomicAdd(bad,1);
 }
-// Fused path computes dot products, one row per warp; L=columns/32. BF16 results.
+// Fused path computes dot products with BF16 results. A matrix row is K warps, K=columns/(32L)=1, 2 or 4, so a
+// matrix with few long rows still gives the GPU enough warps; their partial sums meet in shared memory.
 // Each weight is decoded once and applied to T input vectors: vec is T x columns, results T x rows.
-template<int T> __device__ __forceinline__ void dots(DATA,int n,int L,const h* vec,h* results){
- LANE,rows=n/(32*L);if(warp>=rows)return;
+template<int T> __device__ __forceinline__ void dots(DATA,int n,int L,int cols,const h* vec,h* results){
+ __shared__ float part[4*T];
+ LANE,all=n/(32*L),K=cols/(32*L),col=warp%K*L,rows=all/K,mine=threadIdx.x/32;if(warp>=all)return;
  float sum[T];
  #pragma unroll
  for(int t=0;t<T;t++)sum[t]=0;
  readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,u f){
     #pragma unroll
-    for(int t=0;t<T;t++)sum[t]=fmaf(__uint_as_float(f),bf(vec[32*(t*L+i)+lane]),sum[t]);
+    for(int t=0;t<T;t++)sum[t]=fmaf(__uint_as_float(f),bf(vec[t*cols+32*(col+i)+lane]),sum[t]);
  });
  #pragma unroll
  for(int t=0;t<T;t++){
     for(int d=16;d;d>>=1)sum[t]+=__shfl_down_sync(0xffffffff,sum[t],d);
-    if(!lane)results[t*rows+warp]=tobf(sum[t]);
+    if(!lane){if(K==1)results[t*rows+warp]=tobf(sum[t]);else part[mine*T+t]=sum[t];}
+ }
+ if(K==1)return;
+ __syncthreads();
+ if(!lane&&mine%K==0)for(int t=0;t<T;t++){
+    for(int j=1;j<K;j++)sum[t]+=part[(mine+j)*T+t];
+    results[t*rows+warp/K]=tobf(sum[t]);
  }
 }
-#define FUSED(T) extern "C" __global__ void fused##T(DATA,int n,int L,const h* vec,h* results){dots<T>(raw,states,off,stream,lut,n,L,vec,results);}
+#define FUSED(T) extern "C" __global__ void fused##T(DATA,int n,int L,int cols,const h* vec,h* results){dots<T>(raw,states,off,stream,lut,n,L,cols,vec,results);}
 FUSED(1) FUSED(2) FUSED(3) FUSED(4) FUSED(5) FUSED(6) FUSED(7) FUSED(8)
 // Embedding rows: L=columns/32, one warp per requested id.
 extern "C" __global__ void lookup(DATA,const long long* ids,h* out,int n,int L){
@@ -181,4 +189,14 @@ extern "C" __global__ void olddecode(const b* buf,const int* off,const u* lut,h*
    while(x<(1<<23))x=(x<<8)|buf[k++];
    out[tid*1024+i]=((v&255)<<7)|(r&127)|((r&128)<<8);
  }
+}
+// RMS normalization as Qwen3RMSNorm computes it, one row of D per block: BF16(weight * BF16(x / rms)).
+extern "C" __global__ void rmsnorm(const h* x,const h* weight,h* out,int D,float eps){
+ __shared__ float part[8];int tid=threadIdx.x,B=blockDim.x;x+=(size_t)blockIdx.x*D;out+=(size_t)blockIdx.x*D;float s=0;
+ for(int i=tid;i<D;i+=B){float v=bf(x[i]);s+=v*v;}
+ for(int d=16;d;d>>=1)s+=__shfl_down_sync(0xffffffff,s,d);
+ if(!(tid&31))part[tid>>5]=s;
+ __syncthreads();s=0;for(int j=0;j<B/32;j++)s+=part[j];
+ s=rsqrtf(s/D+eps);
+ for(int i=tid;i<D;i+=B)out[i]=tobf(bf(weight[i])*bf(tobf(bf(x[i])*s)));
 }

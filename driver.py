@@ -42,7 +42,7 @@ class Call:
         if name not in funcs:
             f=P();check(drv.cuModuleGetFunction(c.byref(f),module,name.encode()));funcs[name]=f
         self.f=funcs[name];self.blocks=(n+threads-1)//threads;self.threads=threads
-        self.values=[x if isinstance(x,P) else P(x.data_ptr()) if isinstance(x,t.Tensor) else P() if x is None else I(x) for x in args]
+        self.values=[x if isinstance(x,(P,c.c_float)) else P(x.data_ptr()) if isinstance(x,t.Tensor) else P() if x is None else I(x) for x in args]
         self.params=(P*len(args))(*(c.addressof(v) for v in self.values))
     def __call__(self):
         check(drv.cuLaunchKernel(self.f,self.blocks,1,1,self.threads,1,1,0,P(t.cuda.current_stream().cuda_stream),self.params,None))

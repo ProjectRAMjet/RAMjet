@@ -7,7 +7,8 @@ from model import *
 from transformers import GenerationConfig
 import hashlib
 from safetensors.torch import save_file
-FORMAT='qwen3-rans-bf16-3'
+FORMAT='qwen3-rans-bf16-4' # matrices that share an input are stacked, and long rows are split
+SAME=(FORMAT,'qwen3-rans-bf16-3') # same streams, but 3 keeps every matrix apart; it loads as it is and runs slower
 # Older formats code one exponent per symbol; load converts them. The first has no checksums or codec description.
 OLD={'qwen3-rans-bf16-1':None,'qwen3-rans-bf16-2':dict(symbol='bf16 exponent',symbol_bits=8,literal='bf16 sign+mantissa',literal_bits=8,table_log2=12,seeded_literals=2,lanes=32)}
 # What the kernels in codec.cu decode. A new symbol split gets its own description and kernels.
@@ -19,12 +20,15 @@ def pack(path,mode='fused'):
     gen=GenerationConfig.from_pretrained(root,local_files_only=True)
     host={};info={};total=num=0
     f=Checkpoint()
+    big=[]
     for key in f.keys():
         if key=='lm_head.weight':continue # tied copy of the embedding
         w=f.get_tensor(key)
         assert w.dtype==t.bfloat16,key
-        if w.dim()!=2:host[key]=w.clone();continue
-        w=w.cuda();name='lm_head' if key=='model.embed_tokens.weight' else key.removesuffix('.weight')
+        if w.dim()!=2:host[key]=w.clone()
+        else:big.append('lm_head' if key=='model.embed_tokens.weight' else key.removesuffix('.weight'))
+    for name in joined(big,mode):
+        w=t.cat([f.get_tensor('model.embed_tokens.weight' if n=='lm_head' else n+'.weight').cuda() for n in members(name)])
         p=Packed(w,span(name,w.shape[1],mode))
         assert t.equal(w,p.get()),name
         info[name]=[*w.shape,p.L];total+=p.bytes;num+=w.numel()
@@ -49,8 +53,8 @@ def load(path,layers=None):
     checksums cover every tensor, and each stream is walked with bounds checks before use."""
     with safe_open(str(path),framework='pt',device='cpu') as f,t.inference_mode(False),t.no_grad():
         meta=f.metadata() or {};form=meta.get('format')
-        if form!=FORMAT and form not in OLD:raise ValueError('not a '+FORMAT+' file')
-        codec=CODEC if form==FORMAT else OLD[form]
+        if form not in SAME and form not in OLD:raise ValueError('not a '+FORMAT+' file')
+        codec=CODEC if form in SAME else OLD[form]
         if codec and json.loads(meta['codec'])!=codec:raise ValueError('unsupported codec '+meta['codec'])
         sums=json.loads(meta['sha256']) if codec else None
         cut=lambda k:layers is not None and k.startswith('model.layers.') and int(k.split('.')[2])>=layers
@@ -75,11 +79,12 @@ def load(path,layers=None):
         with t.device('meta'):m=AutoModelForCausalLM.from_config(cfg,dtype=t.bfloat16,attn_implementation='sdpa')
         m.generation_config=GenerationConfig.from_dict(json.loads(meta['generation']))
         linear={n for n,x in m.named_modules() if isinstance(x,t.nn.Linear)}
-        if set(layout)!=linear:raise ValueError('file and model have different matrices')
+        if sorted(n for name in layout for n in members(name))!=sorted(linear):raise ValueError('file and model have different matrices')
         for name,e in layout.items():
-            if tuple(m.get_submodule(name).weight.shape)!=tuple(e['shape']):raise ValueError('wrong shape for '+name)
+            shapes=[m.get_submodule(n).weight.shape for n in members(name)]
+            if any(v[1]!=e['shape'][1] for v in shapes) or sum(v[0] for v in shapes)!=e['shape'][0]:raise ValueError('wrong shape for '+name)
         keys-={name+'.'+k for name in layout for k in PARTS}
-        if form==FORMAT:
+        if form in SAME:
             arena=empty(size,t.uint8)
             for name,e in layout.items():
                 for k,v in Compressed.views(e,arena).items():v.copy_(read(name+'.'+k))

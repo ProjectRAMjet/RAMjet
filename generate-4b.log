@@ -20,3 +20,30 @@ rans eager ms per token median 60.8 tok/s 16.4 peak MB 5483 tokens [304, 18422, 
 7GiB eager ms per token median 226.4 tok/s 4.4 peak MB 7332 tokens [304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320, 4197, 279, 4024, 1614, 304, 1614, 39556, 14, 568, 576, 1614, 374, 304, 1614, 14, 323, 279]
 6.5GiB GPU MB 6636 modules off GPU ['model.layers.29', 'model.layers.30', 'model.layers.31', 'model.layers.32', 'model.layers.33', 'model.layers.34', 'model.layers.35', 'model.norm', 'model.rotary_emb']
 6.5GiB eager ms per token median 245.8 tok/s 4.1 peak MB 6722 tokens [304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320, 4197, 279, 4024, 1614, 304, 1614, 39556, 14, 568, 576, 1614, 374, 304, 1614, 14, 323, 279]
+== Format 4. First 14 layers, both with fast.py
+weights MB {'native': 3626.1, 'rans': 2430.8}
+context   128 native    graph GPU  15.469 ms  wall  15.470  host  8.367 | SM 2340 MHz | eager wall  17.174 ms  issue  16.802 | tok/s graph   64.6 eager  58.2 | scratch MB   10.2 | GPU rounds beating native 0/7 | graph=eager tokens True, first difference from native none
+context   128 rans      graph GPU  12.243 ms  wall  12.244  host  6.212 | SM 1605 MHz | eager wall  13.824 ms  issue  13.387 | tok/s graph   81.7 eager  72.3 | scratch MB   56.8 | GPU rounds beating native 7/7 | graph=eager tokens True, first difference from native 53
+weights MB {'native': 3626.1, 'rans': 2430.8}
+context  2048 native    graph GPU  17.245 ms  wall  17.247  host  9.339 | SM 2115 MHz | eager wall  18.895 ms  issue  18.449 | tok/s graph   58.0 eager  52.9 | scratch MB   44.3 | GPU rounds beating native 0/7 | graph=eager tokens True, first difference from native none
+context  2048 rans      graph GPU  14.432 ms  wall  14.434  host  7.379 | SM 1605 MHz | eager wall  16.020 ms  issue  15.636 | tok/s graph   69.3 eager  62.4 | scratch MB   81.1 | GPU rounds beating native 7/7 | graph=eager tokens True, first difference from native 18
+weights MB {'native': 3626.1, 'rans': 2430.8}
+context  4096 native    graph GPU  18.836 ms  wall  18.838  host 10.143 | SM 2055 MHz | eager wall  20.236 ms  issue  19.658 | tok/s graph   53.1 eager  49.4 | scratch MB   62.5 | GPU rounds beating native 0/7 | graph=eager tokens True, first difference from native none
+context  4096 rans      graph GPU  16.414 ms  wall  16.416  host  8.336 | SM 1680 MHz | eager wall  17.780 ms  issue  17.258 | tok/s graph   60.9 eager  56.2 | scratch MB   78.7 | GPU rounds beating native 7/7 | graph=eager tokens True, first difference from native none
+== All 36 layers; q4b is format 3, q4m is format 4, fast=1 uses fast.py
+q4b.safetensors    fast=0 context  128  30.69 ms range 30.66-30.72 SM,mem,W,C [2070, 8001, 85, 71]
+q4b.safetensors    fast=0 context 2048  40.75 ms range 40.72-40.79 SM,mem,W,C [2100, 8001, 85, 71]
+q4b.safetensors    fast=0 context 4096  51.91 ms range 51.88-51.95 SM,mem,W,C [2115, 8001, 85, 71]
+   eager 128: 44.1 ms  tokens [525, 304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320]
+q4m.safetensors    fast=0 context  128  28.60 ms range 28.44-29.25 SM,mem,W,C [1980, 8001, 84, 74]
+q4m.safetensors    fast=0 context 2048  38.75 ms range 38.59-39.40 SM,mem,W,C [2010, 8001, 84, 74]
+q4m.safetensors    fast=0 context 4096  49.62 ms range 49.35-49.94 SM,mem,W,C [2040, 8001, 84, 75]
+   eager 128: 40.8 ms  tokens [525, 304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320]
+q4m.safetensors    fast=1 context  128  27.49 ms range 27.17-27.54 SM,mem,W,C [1680, 8001, 76, 75]
+q4m.safetensors    fast=1 context 2048  31.67 ms range 31.29-31.86 SM,mem,W,C [1785, 8001, 76, 75]
+q4m.safetensors    fast=1 context 4096  35.82 ms range 35.44-35.96 SM,mem,W,C [1920, 8001, 73, 75]
+   eager 128: 31.7 ms  tokens [525, 304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320]
+q4b.safetensors    fast=0 context  128  32.35 ms range 32.15-32.48 SM,mem,W,C [1785, 8001, 74, 75]
+q4b.safetensors    fast=0 context 2048  43.65 ms range 42.99-43.75 SM,mem,W,C [1770, 8001, 71, 75]
+q4b.safetensors    fast=0 context 4096  54.43 ms range 54.11-55.19 SM,mem,W,C [1800, 8001, 73, 75]
+   eager 128: 44.0 ms  tokens [525, 304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320]
