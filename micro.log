@@ -1,0 +1,16 @@
+model.layers.0.mlp.up_proj.weight native ms 0.01277
+L 0 bpw 10.6897 decode 0.37248 staged 0.31245 
+L 32 bpw 11.4103 decode 0.02012 staged 0.02826 fused 0.02207 diff 1 max 0.0009765625
+L 64 bpw 11.0216 decode 0.02303 staged 0.02995 
+L 128 bpw 10.8264 decode 0.02708 staged 0.03277 
+model.layers.0.mlp.down_proj.weight native ms 0.01501
+L 0 bpw 10.677 decode 0.3147 staged 0.3245 
+L 32 bpw 11.3958 decode 0.0202 staged 0.02988 
+L 64 bpw 11.0091 decode 0.02179 staged 0.03148 
+L 128 bpw 10.8141 decode 0.02588 staged 0.03607 
+L 96 bpw 10.8791 decode 0.02294 staged 0.03287 fused 0.02483 diff 0 max 0.0
+model.embed_tokens.weight native ms 1.25542
+L 0 bpw 10.6511 decode 14.36099 staged 15.84312 
+L 32 bpw 11.3709 decode 2.59215 staged 3.85102 fused 0.95186 diff 112 max 0.015625
+L 64 bpw 10.983 decode 2.7093 staged 3.95325 
+L 128 bpw 10.7879 decode 3.00421 staged 4.25199 

@@ -1,0 +1,33 @@
+import torch as t,ctypes as c,os,sys,time
+from pathlib import Path
+os.chdir(Path(__file__).parent)
+P=c.c_void_p;I=c.c_int;U=c.c_uint
+t.cuda.init(); t.empty(1,device='cuda')
+drv=c.WinDLL('nvcuda.dll')
+lib=Path(t.__file__).parent/'lib'
+nv=c.WinDLL(str(lib/'nvrtc64_120_0.dll'))
+def check(v):
+    if v:raise RuntimeError('CUDA status '+str(v))
+def build(src):
+    prog=P()
+    check(nv.nvrtcCreateProgram(c.byref(prog),src.encode(),b'codec.cu',0,None,None))
+    opts=[('---gpu-architecture=sm_%d%d'%t.cuda.get_device_capability()).lstrip('-').encode(),b'-std=c++17']
+    opts[0]=b'--'+opts[0]
+    rc=nv.nvrtcCompileProgram(prog,len(opts),(c.c_char_p*len(opts))(*opts))
+    sz=c.c_size_t()
+    nv.nvrtcGetProgramLogSize(prog,c.byref(sz))
+    log=c.create_string_buffer(sz.value);nv.nvrtcGetProgramLog(prog,log)
+    if log.value:print(log.value.decode())
+    check(rc);check(nv.nvrtcGetCUBINSize(prog,c.byref(sz)))
+    blob=c.create_string_buffer(sz.value);check(nv.nvrtcGetCUBIN(prog,blob))
+    nv.nvrtcDestroyProgram(c.byref(prog))
+    mod=P();check(drv.cuModuleLoadData(c.byref(mod),blob))
+    return mod
+module=build(Path('codec.cu').read_text())
+funcs={}
+def launch(name,n,threads,*args):
+    if name not in funcs:
+        f=P();check(drv.cuModuleGetFunction(c.byref(f),module,name.encode()));funcs[name]=f
+    values=[P(x.data_ptr()) if isinstance(x,t.Tensor) else I(x) for x in args]
+    params=(P*len(args))(*(c.addressof(v) for v in values))
+    check(drv.cuLaunchKernel(funcs[name],(n+threads-1)//threads,1,1,threads,1,1,0,P(t.cuda.current_stream().cuda_stream),params,None))
