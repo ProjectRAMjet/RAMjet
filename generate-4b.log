@@ -47,3 +47,31 @@ q4b.safetensors    fast=0 context  128  32.35 ms range 32.15-32.48 SM,mem,W,C [1
 q4b.safetensors    fast=0 context 2048  43.65 ms range 42.99-43.75 SM,mem,W,C [1770, 8001, 71, 75]
 q4b.safetensors    fast=0 context 4096  54.43 ms range 54.11-55.19 SM,mem,W,C [1800, 8001, 73, 75]
    eager 128: 44.0 ms  tokens [525, 304, 18422, 14, 323, 279, 1614, 374, 304, 1614, 14, 320]
+
+== Rerun after fixing the clock monitor in generate.py; use these for eager times
+== (4B, format 3) q4b.safetensors --no-native --contexts 128
+context   128 rans      graph GPU  30.637 ms  wall  30.638  host 27.381 | SM 2085 MHz | eager wall  37.180 ms  issue  37.145 | tok/s graph   32.6 eager  26.9 | scratch MB   56.8 | GPU rounds beating rans 0/3 | graph=eager tokens True, first difference from rans none
+== (4B, format 4) q4m.safetensors --no-native --contexts 128
+context   128 rans      graph GPU  28.380 ms  wall  28.382  host 25.237 | SM 1995 MHz | eager wall  37.655 ms  issue  37.621 | tok/s graph   35.2 eager  26.6 | scratch MB   56.8 | GPU rounds beating rans 0/3 | graph=eager tokens True, first difference from rans none
+== (4B, format 4) q4m.safetensors --no-native --contexts 128 --fast
+context   128 rans      graph GPU  27.539 ms  wall  27.540  host 21.961 | SM 1672 MHz | eager wall  31.385 ms  issue  30.943 | tok/s graph   36.3 eager  31.9 | scratch MB   56.8 | GPU rounds beating rans 0/3 | graph=eager tokens True, first difference from rans none
+== (4B, format 3) q4b.safetensors --no-native --contexts 128
+context   128 rans      graph GPU  32.703 ms  wall  32.704  host 29.306 | SM 1695 MHz | eager wall  40.492 ms  issue  40.457 | tok/s graph   30.6 eager  24.7 | scratch MB   56.8 | GPU rounds beating rans 0/3 | graph=eager tokens True, first difference from rans none
+== (4B, format 4) q4m.safetensors --layers 14 --contexts 128 --fast
+context   128 native    graph GPU  15.533 ms  wall  15.534  host  8.402 | SM 2235 MHz | eager wall  17.012 ms  issue  16.517 | tok/s graph   64.4 eager  58.8 | scratch MB   10.2 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context   128 rans      graph GPU  12.352 ms  wall  12.353  host  6.282 | SM 1605 MHz | eager wall  13.729 ms  issue  13.354 | tok/s graph   80.9 eager  72.8 | scratch MB   56.8 | GPU rounds beating native 3/3 | graph=eager tokens True, first difference from native 42
+== (0.6B, format 3) q3.safetensors --contexts 128,2048
+context   128 native    graph GPU   7.881 ms  wall   7.882  host  6.945 | SM 2430 MHz | eager wall  31.177 ms  issue  31.159 | tok/s graph  126.9 eager  32.1 | scratch MB    3.6 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context   128 rans      graph GPU   7.286 ms  wall   7.286  host  6.459 | SM 2145 MHz | eager wall  33.532 ms  issue  33.520 | tok/s graph  137.2 eager  29.8 | scratch MB    9.8 | GPU rounds beating native 3/3 | graph=eager tokens True, first difference from native 3
+context  2048 native    graph GPU  13.179 ms  wall  13.181  host 11.384 | SM 2205 MHz | eager wall  34.070 ms  issue  34.051 | tok/s graph   75.9 eager  29.4 | scratch MB   28.8 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context  2048 rans      graph GPU  13.300 ms  wall  13.301  host 11.593 | SM 2070 MHz | eager wall  35.082 ms  issue  35.069 | tok/s graph   75.2 eager  28.5 | scratch MB   28.8 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native 5
+== (0.6B, format 4) q3m.safetensors --contexts 128,2048
+context   128 native    graph GPU   8.053 ms  wall   8.054  host  7.028 | SM 2220 MHz | eager wall  35.040 ms  issue  35.022 | tok/s graph  124.2 eager  28.5 | scratch MB    3.6 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context   128 rans      graph GPU   7.535 ms  wall   7.535  host  6.658 | SM 2040 MHz | eager wall  36.037 ms  issue  36.023 | tok/s graph  132.7 eager  27.7 | scratch MB    9.8 | GPU rounds beating native 3/3 | graph=eager tokens True, first difference from native 3
+context  2048 native    graph GPU  13.284 ms  wall  13.285  host 11.597 | SM 2175 MHz | eager wall  40.816 ms  issue  40.798 | tok/s graph   75.3 eager  24.5 | scratch MB   28.8 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context  2048 rans      graph GPU  13.151 ms  wall  13.151  host 11.298 | SM 2025 MHz | eager wall  34.984 ms  issue  34.970 | tok/s graph   76.0 eager  28.6 | scratch MB   28.8 | GPU rounds beating native 2/3 | graph=eager tokens True, first difference from native 5
+== (0.6B, format 4) q3m.safetensors --contexts 128,2048 --fast
+context   128 native    graph GPU   6.893 ms  wall   6.894  host  5.415 | SM 2280 MHz | eager wall  30.132 ms  issue  30.113 | tok/s graph  145.1 eager  33.2 | scratch MB    3.5 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context   128 rans      graph GPU   6.142 ms  wall   6.143  host  4.678 | SM 1958 MHz | eager wall  23.726 ms  issue  23.713 | tok/s graph  162.8 eager  42.1 | scratch MB    9.8 | GPU rounds beating native 3/3 | graph=eager tokens True, first difference from native 7
+context  2048 native    graph GPU   9.880 ms  wall   9.881  host  7.669 | SM 2100 MHz | eager wall  22.324 ms  issue  22.306 | tok/s graph  101.2 eager  44.8 | scratch MB   20.1 | GPU rounds beating native 0/3 | graph=eager tokens True, first difference from native none
+context  2048 rans      graph GPU   9.214 ms  wall   9.215  host  6.970 | SM 1928 MHz | eager wall  20.720 ms  issue  20.708 | tok/s graph  108.5 eager  48.3 | scratch MB   23.4 | GPU rounds beating native 3/3 | graph=eager tokens True, first difference from native 4

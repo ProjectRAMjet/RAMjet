@@ -18,16 +18,20 @@ round only, as a token check; ignore its times).
 from store import *
 from fast import speed
 from transformers import StaticCache
-import argparse,contextlib,subprocess,threading
+import argparse,contextlib,threading
 STEPS=64
 class Clocks:
-    """Samples the GPU core clock. Decoding depends on it far more than native inference does."""
+    """Samples the GPU core clock. Decoding depends on it far more than native inference does.
+    Reads NVML from a thread of this process, so nothing is left running however the process ends."""
     def __init__(self):
-        self.seen=[];self.p=subprocess.Popen(['nvidia-smi','--query-gpu=clocks.sm','--format=csv,noheader,nounits','-lms','100'],stdout=subprocess.PIPE,text=True)
+        self.seen=[];self.nv=c.CDLL('nvml.dll');self.gpu=P();self.done=threading.Event()
+        uuid='GPU-'+str(t.cuda.get_device_properties(DEVICE).uuid)
+        if self.nv.nvmlInit_v2() or self.nv.nvmlDeviceGetHandleByUUID(uuid.encode(),c.byref(self.gpu)):raise RuntimeError('NVML cannot find '+uuid)
         threading.Thread(target=self.read,daemon=True).start()
     def read(self):
-        for line in self.p.stdout:
-            if line.strip().isdigit():self.seen.append((time.perf_counter(),int(line)))
+        v=U()
+        while not self.done.wait(.1):
+            if not self.nv.nvmlDeviceGetClockInfo(self.gpu,1,c.byref(v)):self.seen.append((time.perf_counter(),v.value)) # 1: SM clock
     def since(self,start):return [v for at,v in list(self.seen) if at>=start]
 class Generator:
     """One model at one context length. The graph reads and updates token and position in place."""
@@ -107,6 +111,6 @@ def main():
                 wins=sum(x[2]<y[2] for x,y in zip(rows[k,'graph'],rows[base,'graph']))
                 print(f"context {n:5} {k:9} graph GPU {g[2]:7.3f} ms  wall {g[0]:7.3f}  host {g[1]:6.3f} | SM {statistics.median(mhz[k,'graph'] or [0]):4.0f} MHz | eager wall {e[0]:7.3f} ms  issue {e[1]:7.3f} | tok/s graph {1e3/g[0]:6.1f} eager {1e3/e[0]:5.1f} | scratch MB {peak[k]:6.1f} | GPU rounds beating {base} {wins}/{a.rounds} | graph=eager tokens {t.equal(tokens[k,'graph'],tokens[k,'eager'])}, first difference from {base} {same}",flush=True)
             del gen;gc.collect();t.cuda.empty_cache()
-    clocks.p.terminate()
+    clocks.done.set()
 if __name__=='__main__':
     with t.cuda.stream(t.cuda.Stream()),t.inference_mode():main()

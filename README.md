@@ -57,6 +57,10 @@ All 36 layers, rANS only, GPU ms per step. Format 3 ran first and last because t
 | 2048 | 40.75 | 38.75 | 31.67 | 43.65 |
 | 4096 | 51.91 | 49.62 | 35.82 | 54.43 |
 
+Step by step from Python at 128 tokens, wall ms per token under sustained load: format 3 took 37.2 and 40.5 (first and last run), format 4 took 37.7, and format 4 with fast.py took 31.4. Stacking matrices alone does not speed up Python stepping; fast.py does.
+
+Qwen3-0.6B in format 4 with fast.py on both sides, GPU ms per graph step, native / rANS: 6.89 / 6.14 at 128 tokens and 9.88 / 9.21 at 2048. Python stepping on 0.6B takes 20 to 40 ms under sustained load and varies too much between runs to rank anything.
+
 Against offloading, measured with format 3, the complete model step by step from Python at 128 tokens: rANS 60.8 ms per token, native with four layers offloaded by accelerate 226.4 ms. Other offloading software may be faster than accelerate.
 
 What changed in format 4: matrices that multiply the same input are stacked and decoded by one launch (Q/K/V, and the MLP gate/up), and rows longer than 2560 weights are shared by 2 or 4 warps. A 2560-row matrix is only 1.5 GPU-fulls of warps, so half the GPU used to idle at the end. Format 3 files still load, unchanged and slower; pack again to upgrade.
