@@ -1,0 +1,33 @@
+FP8 (E4M3) prototype: rANS-coded exponents against a plain FP8 kernel. RTX 4070 Laptop, Qwen3-4B layers 0,7,14,21,28,
+weights rounded to FP8 with one scale per row. Matrix work only, one token, cold reads, alternating runs, GPU time.
+Real FP8 checkpoints with a scale per 128-weight block are not supported yet.
+
+== At 1605 MHz (python fp8.py)
+plain FP8  0.4227 ms per layer (0.4225-0.4228)   +0.0% vs plain FP8, faster in 0 of 7 | 8.000 bits per weight | SM 1605 MHz
+rANS FP8   0.4388 ms per layer (0.4383-0.4394)   +3.8% vs plain FP8, faster in 0 of 7 | 6.836 bits per weight | SM 1605 MHz
+rANS E4M4  0.4867 ms per layer (0.4859-0.4888)  +15.1% vs plain FP8, faster in 0 of 7 | 7.978 bits per weight | SM 1605 MHz
+rANS E4M5  0.5124 ms per layer (0.5123-0.5129)  +21.2% vs plain FP8, faster in 0 of 7 | 8.861 bits per weight | SM 1605 MHz
+rANS BF16  0.6419 ms per layer (0.6418-0.6496)  +51.8% vs plain FP8, faster in 0 of 7 | 10.736 bits per weight | SM 1605 MHz
+
+== Same comparison at about 1770 MHz, earlier the same evening
+plain FP8  0.4205 ms per layer (0.4202-0.4210)
+rANS FP8   0.4088 ms per layer (0.4060-0.4105)  -2.8%, faster in 7 of 7
+rANS E4M4  0.4662    rANS E4M5  0.5033    rANS BF16  0.6225
+The result depends on the clock: rANS FP8 is ahead when the GPU is cool and behind when it is hot.
+
+== By matrix at 1605 MHz, ms: plain FP8 / rANS FP8
+Q/K/V 0.0673 / 0.0712   O 0.0467 / 0.0520   gate+up 0.2047 / 0.2022   down 0.1043 / 0.1125
+Matrices with many rows tie; those giving the GPU only 3 to 4 rounds of warps lose 6 to 11%.
+
+== Whole Qwen3-4B, 7168 tokens, weights rounded, against exact weights (fp8_accuracy.py). Activations are not rounded.
+BF16 as normally run   loss 2.7608 (+0.0010)  KL 0.00138  same top token 98.03%  [35s]
+5 mantissa bits        loss 2.7632 (+0.0034)  KL 0.00180  same top token 97.89%  [79s]
+4 mantissa bits        loss 2.7644 (+0.0046)  KL 0.00320  same top token 97.36%  [74s]
+3 mantissa bits (FP8)  loss 2.7717 (+0.0118)  KL 0.01005  same top token 95.58%  [72s]
+2 mantissa bits        loss 2.7716 (+0.0118)  KL 0.03094  same top token 91.76%  [111s]
+
+== Tried and removed (outputs matched, no reliable gain)
+32-bit state with 16-bit refills: 6.744 bits per weight instead of 6.836, but 10% slower than plain FP8 at about 2000 MHz.
+8-byte table entries, FP32 inputs, one refill per group: no gain.
+Table in shared memory, blocks looping over many rows: decoder ceiling 293 to 375 G weights/s in cache, no gain on cold reads.
+Reading ahead: no gain. Uneven rounds of warps cost about 3%.
