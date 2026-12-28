@@ -5,7 +5,44 @@ READ FIRST: from about 75 C this laptop also lowers its MEMORY clock, 8001 to 70
 Plain FP8 reads then fall from 240 to 181 GB/s while the decoder keeps its speed. Timings taken before generate.py
 logged the memory clock can mix these states. The race now compares only samples at equal clocks.
 
-######## Faster rANS kernel: as fast as plain FP8 at 1605/8001 MHz ########
+######## Current kernel: trimmed starting states, two pairs decoded at once. Faster than plain FP8 at 1605/8001 MHz ########
+
+What changed: only the used hex digits of the high half of each lane's 64-bit starting state are stored, which saves about
+10 of 32 bits per lane, 0.12 bits per weight. Two pairs are decoded with 32-bit steps and one wide multiply. The first two
+pairs do not need the trimmed digits, so they decode while those and the first refill words are loading. Outputs are
+unchanged. The 32-bit coder keeps its layout.
+
+== Matrix work of layers 0,7,14,21,28, FP8 with a scale per 128 x 128 block (python fp8.py)
+round trips ok
+core 1605 MHz, memory 8001 MHz
+  plain FP8  0.4209 ms per layer (10-90%: 0.4206-0.4211, 163 samples)    +0.0% vs plain FP8 | 8.002 bits per weight
+  rANS FP8   0.4090 ms per layer (10-90%: 0.4087-0.4096, 163 samples)    -2.8% vs plain FP8 | 6.738 bits per weight
+  rANS E4M4  0.4625 ms per layer (10-90%: 0.4623-0.4631, 163 samples)    +9.9% vs plain FP8 | 7.853 bits per weight
+  BF16       0.8248 ms per layer (10-90%: 0.8247-0.8252, 163 samples)   +96.0% vs plain FP8 | 16.000 bits per weight
+  rANS BF16  0.6419 ms per layer (10-90%: 0.6417-0.6426, 163 samples)   +52.5% vs plain FP8 | 10.736 bits per weight
+
+== Against llama.cpp b13043, official Qwen3-4B-FP8 weights, layers 0,9,18,27,35 (python fp8_llamacpp.py)
+llama.cpp FP8 results against double precision: largest relative error 1.2e-07
+core 1605 MHz, memory 8001 MHz
+  llama.cpp FP8  0.4503 ms per layer (10-90%: 0.4499-0.4508, 465 samples)   +0.0%  224 G weights/s
+  our plain FP8  0.4224 ms per layer (10-90%: 0.4215-0.4233, 465 samples)   -6.2%  239 G weights/s
+  our rANS FP8   0.4094 ms per layer (10-90%: 0.4085-0.4105, 465 samples)   -9.1%  247 G weights/s
+
+== Official checkpoint, whole model (python fp8_model.py FILE rans|plain 128,2048 FOLDER)
+rANS round trip of 144 of 144 stacked matrices exact, products identical to plain FP8 | 6.762 bits per weight | 3071 MB instead of 3634 MB
+rans FP8 weights 3593 MB, GPU memory 3618 MB
+context  128  graph GPU 20.20 ms per token, 49.5 tok/s | eager 30.78 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
+context 2048  graph GPU 25.56 ms per token, 39.1 tok/s | eager 30.20 ms | core 1605-1605, memory 8001-8001 MHz | tokens [23, 16, 24, 17, 760, 220, 19, 15] all 8f72b2cd3a30
+plain FP8 weights 4156 MB, GPU memory 4172 MB
+context  128  graph GPU 20.64 ms per token, 48.4 tok/s | eager 28.18 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
+context 2048  graph GPU 26.02 ms per token, 38.4 tok/s | eager 30.67 ms | core 1605-1605, memory 8001-8001 MHz | tokens [23, 16, 24, 17, 760, 220, 19, 15] all 8f72b2cd3a30
+
+== Steps, us per layer on layers 0,9,18,27,35: plain 423.1, kernel before 424.7, with two pairs at once 421.7,
+trimmed only 427.9, trimmed and two pairs at once 421.1, also decoding while the digits load 410.8.
+Whole bytes instead of hex digits: 0.02 bits larger and not faster. Exact bit lengths would save about 0.5 bits more per lane.
+Still above the ideal for coded exponent pairs with raw sign and mantissa: 0.10 of 6.66 bits per weight.
+
+######## Before that: as fast as plain FP8 at 1605/8001 MHz, whole 64-bit starting states ########
 
 What changed: literals, inputs and scale of a group are requested one group early, the block scale is applied to the sum
 of 8 products instead of to 8 inputs, the 2^60 is added to the BF16 exponents as an integer, and the table holds the
@@ -45,7 +82,7 @@ registers (+4% to +7% against plain), touching the stream ahead, other K (o_proj
 == Sign and mantissa, 18 layers of the official checkpoint, bits per weight: sign 1.000, mantissa given exponent 2.939.
 Coding them could save at most 0.061 bits (0.9%) and would double the symbols to decode, so they stay raw.
 
-######## Before the faster kernel ########
+######## Before loading one group early ########
 
 == Matrix work of layers 0,7,14,21,28, FP8 with a scale per 128 x 128 block (python fp8.py)
 core 1605 MHz, memory 8001 MHz

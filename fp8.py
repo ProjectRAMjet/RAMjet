@@ -39,9 +39,10 @@ class Coded(Plain):
     def setup(s,q):
         W=s.warps;G=s.G;big=s.bits==64;h=empty(256).zero_();Kernel('fhist',256*1024,256,q,q.numel(),h)()
         enc,lut=tables(normalize(h.cpu().numpy().astype(float)));s.lut=packed(lut);count=empty(W);e=lambda *a:Kernel('enc%d'%s.bits,W*32,128,q,W,G,enc,count,*a)()
-        e(None,None,None,None,None,0);end=count.cumsum(0,dtype=t.int32);s.off=end-count
-        s.stream=empty(int(end[-1]),t.int32 if big else t.int16);s.states=empty(W*32,t.int64 if big else t.int32);s.raw=empty(W*32*(G-1));s.tail=None if big else empty(W*32,t.int16)
-        e(s.off,s.stream,s.states,s.raw,s.tail,1);s.parts=[s.raw,s.tail,s.states,s.off,s.stream,s.lut];s.bytes=sum(v.nbytes for v in s.parts if v is not None)
+        e(None,None,None,None,None,0);end=count.cumsum(0,dtype=t.int32);off=end-count
+        s.stream=empty(int(end[-1])+32*big,t.int32 if big else t.int16).zero_();s.states=empty(W*32);s.raw=empty(W*32*(G-1))
+        last=empty((W,4)) if big else empty(W*32,t.int16);e(off,s.stream,s.states,s.raw,last,1) # head or tail in fp8.cu
+        s.parts=[s.raw,last,s.states,*([] if big else [off]),s.stream,s.lut];s.bytes=sum(v.nbytes for v in s.parts)
         s.call=Kernel('fdot%s%d'%(s.b,s.bits),W*32,128,*s.parts,W,G,s.K,s.scale,s.x,s.y)
     def get(s):
         o=empty((s.rows,s.cols),t.uint8);bad=empty(1).zero_();Kernel('fdec%d'%s.bits,s.warps*32,128,*s.parts,s.warps,s.G,o,bad)();assert int(bad)==0,int(bad);return o
