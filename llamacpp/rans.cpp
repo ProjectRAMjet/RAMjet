@@ -1,0 +1,348 @@
+// llama.cpp backend plugin: keeps BF16 weights rANS-compressed in GPU memory and multiplies straight from them.
+// Everything else goes to llama.cpp's own CUDA backend, which this device wraps.
+// Load with GGML_BACKEND_PATH=<this dll>, turn on with --device RANS0. Built against ggml backend API 3 (b13043).
+#include "ggml-backend-impl.h"
+#include <cuda.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include "ptx.h"
+extern "C" { int _fltused=0x9875; GGML_API void ggml_log_internal(enum ggml_log_level level,const char* format,...); }
+#define SAY(...) ggml_log_internal(GGML_LOG_LEVEL_INFO,__VA_ARGS__)
+#define CU(x) do{CUresult r_=(x);if(r_){const char* m_="";cuGetErrorString(r_,&m_);GGML_ABORT("rans: %s failed: %s",#x,m_);}}while(0)
+typedef unsigned int u32;typedef long long i64;
+
+// Same layout as ggml-impl.h; only used to hand slices of a graph to the CUDA backend.
+struct ggml_hash_set{size_t size;u32* used;ggml_tensor** keys;};
+struct ggml_cgraph{int size,n_nodes,n_leafs;ggml_tensor **nodes,**grads,**grad_accs,**leafs;int32_t* use_counts;ggml_hash_set visited_hash_set;enum ggml_cgraph_eval_order order;uint64_t uid;};
+
+static const int GROUP=8;                    // most input vectors per decoding pass
+static const size_t STAGED=64u<<20;          // matrices up to this size are decoded whole for larger batches
+static ggml_backend_dev_t inner;             // llama.cpp's CUDA0
+static CUdevice gpu;static CUcontext ctx;static CUmodule module_;
+static CUfunction f_hist2,f_encode,f_decode,f_verify,f_dots[GROUP+1];
+static size_t largest_staged;                // bytes of the largest matrix that may need the scratch copy
+extern ggml_backend_buffer_type buft_;extern ggml_backend_device device_;extern ggml_backend_reg reg_;
+
+struct Weight{int n,rows,cols,L;CUdeviceptr raw,states,off,stream,lut;size_t bytes;char* pending;size_t received;};
+struct Store{CUdeviceptr base;size_t reserved,mapped,used,plain;Weight* weights;int count;CUmemGenericAllocationHandle* chunks;int n_chunks;};
+static const size_t CHUNK=16u<<20;
+
+static void start(){
+    if(ctx)return;
+    CU(cuInit(0));CU(cuDeviceGet(&gpu,0));CU(cuDevicePrimaryCtxRetain(&ctx,gpu));CU(cuCtxSetCurrent(ctx));
+    CU(cuModuleLoadData(&module_,PTX));
+    CU(cuModuleGetFunction(&f_hist2,module_,"hist2"));CU(cuModuleGetFunction(&f_encode,module_,"encode"));
+    CU(cuModuleGetFunction(&f_decode,module_,"decode"));CU(cuModuleGetFunction(&f_verify,module_,"verify"));
+    char name[]="dotsf1";for(int t=1;t<=GROUP;t++){name[5]='0'+t;CU(cuModuleGetFunction(f_dots+t,module_,name));}
+}
+static void use(){start();CU(cuCtxSetCurrent(ctx));}
+template<class... A> static void launch(CUfunction f,CUstream s,i64 threads,int block,A... a){
+    void* p[]={(void*)&a...};CU(cuLaunchKernel(f,(u32)((threads+block-1)/block),1,1,block,1,1,0,s,p,NULL));
+}
+
+// ---- which weights: BF16 matrices whose rows split into 1, 2 or 4 whole warps. Returns words per lane, or 0.
+static int lane_words(const ggml_tensor* t){
+    if(t->type!=GGML_TYPE_BF16||t->ne[2]!=1||t->ne[3]!=1||t->view_src||!ggml_is_contiguous(t))return 0;
+    i64 c=t->ne[0];if(c*t->ne[1]>0x7fffffff)return 0;
+    int k=1;while(k<4&&c/k>2560&&c%(256*k)==0)k*=2;
+    if(c%(32*k))return 0;
+    i64 L=c/(32*k);return L>=8&&L%4==0?(int)L:0;
+}
+
+// ---- frequency tables, as codec.py builds them
+static void normalize(const double* a,int* f,int size){
+    double total=0;int sum=0;for(int i=0;i<size;i++)total+=a[i];
+    for(int i=0;i<size;i++){f[i]=(int)rint(4096*a[i]/total);if(!f[i]&&a[i]>0)f[i]=1;sum+=f[i];}
+    while(sum!=4096){
+        int d=sum<4096?1:-1,at=-1;double best=0;
+        for(int i=0;i<size;i++){if(f[i]+d<1)continue;int m=d<0?2:1;double v=a[i]*log1p((double)d/(f[i]>m?f[i]:m));if(at<0||v>best){best=v;at=i;}}
+        f[at]+=d;sum+=d;
+    }
+    int hi=0,lo=0;for(int i=1;i<size;i++){if(f[i]>f[hi])hi=i;if(f[i]<f[lo])lo=i;}
+    if(f[hi]==4096){f[hi]--;f[lo]=1;}
+}
+static int pair_tables(const u32* h,i64 n,u32* enc,u32* dec){
+    // Row and column 0 of the padded histogram stand for exponent -1.
+    int at=0;double most=-1;
+    for(int b=0;b<242;b++){double s=0;for(int i=b?b:1;i<b+16;i++)for(int j=b?b:1;j<b+16;j++)s+=h[(i-1)*256+j-1];if(s>most){most=s;at=b;}}
+    double a[256],c[256];int order[256],f[256],best[256];double cost=-1;
+    for(int i=0;i<16;i++)for(int j=0;j<16;j++)a[i*16+j]=at+i&&at+j?h[(at+i-1)*256+at+j-1]:0;
+    a[0]=0;
+    for(int i=0;i<256;i++){int j=i;while(j&&a[order[j-1]]<a[i]){order[j]=order[j-1];j--;}order[j]=i;}
+    const int sizes[]={16,32,48,64,96,128,160,192,255};
+    for(int s:sizes){
+        double left=(double)(n/2);memcpy(c,a,sizeof c);for(int i=s;i<256;i++)c[order[i]]=0;c[0]=0;
+        for(int i=0;i<256;i++)left-=c[i];
+        c[0]=left;normalize(c,f,256);
+        double v=120*c[0];for(int i=0;i<256;i++)if(c[i]>0)v-=c[i]*log(f[i]/4096.0)/0.6931471805599453;
+        if(cost<0||v<cost){cost=v;memcpy(best,f,sizeof f);}
+    }
+    int sum=0,k=0;
+    for(int i=0;i<256;i++){enc[i]=(u32)best[i]<<16|(u32)sum;sum+=best[i];for(int j=0;j<best[i];j++)dec[k++]=(u32)best[i]<<20|(u32)j<<8|(u32)i;}
+    dec[4096]=(u32)((at-1)*65537);return at-1;
+}
+
+// ---- compressed storage: reserve addresses for the full size, back only what the compressed data needs
+static CUdeviceptr take(Store* s,size_t bytes){
+    size_t at=(s->used+255)&~(size_t)255;
+    if(at+bytes>s->reserved)GGML_ABORT("rans: compressed weights larger than the originals");
+    while(at+bytes>s->mapped){
+        CUmemAllocationProp p;memset(&p,0,sizeof p);p.type=CU_MEM_ALLOCATION_TYPE_PINNED;p.location.type=CU_MEM_LOCATION_TYPE_DEVICE;p.location.id=0;
+        CUmemGenericAllocationHandle c;CU(cuMemCreate(&c,CHUNK,&p,0));CU(cuMemMap(s->base+s->mapped,CHUNK,0,c,0));
+        CUmemAccessDesc d;memset(&d,0,sizeof d);d.location=p.location;d.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;CU(cuMemSetAccess(s->base+s->mapped,CHUNK,&d,1));
+        s->chunks[s->n_chunks++]=c;s->mapped+=CHUNK;
+    }
+    s->used=at+bytes;return s->base+at;
+}
+static void compress(Store* s,Weight* w,const void* data){
+    use();
+    size_t size=(size_t)w->n*2;int n=w->n,L=w->L,warps=n/(32*L);CUdeviceptr in,tmp;const CUstream q=NULL;
+    CU(cuMemAlloc(&in,size));CU(cuMemcpyHtoD(in,data,size));
+    CU(cuMemAlloc(&tmp,65536*4+(size_t)warps*8+4096));
+    CUdeviceptr counts=tmp+65536*4,escapes=counts+(size_t)warps*4,enc=escapes+(size_t)warps*4,none=0;
+    CU(cuMemsetD32(tmp,0,65536));launch(f_hist2,q,256*1024,256,in,n,tmp);
+    u32* host=(u32*)malloc(65536*4);u32 e[256];static u32 dec[4097];
+    CU(cuMemcpyDtoH(host,tmp,65536*4));int base=pair_tables(host,n,e,dec);free(host);
+    CU(cuMemcpyHtoD(enc,e,sizeof e));int flag=0;
+    launch(f_encode,q,n/L,128,in,n,L,base,enc,counts,escapes,none,none,none,none,flag);
+    int* off=(int*)malloc((size_t)warps*8);CU(cuMemcpyDtoH(off,counts,(size_t)warps*8));
+    i64 length=0;for(int i=0;i<warps;i++){int c=off[i];off[i]=(int)((u32)length|(u32)off[warps+i]<<31);length+=c;}
+    if(length>0x7fffffff)GGML_ABORT("rans: matrix too large");
+    size_t used=s->used;
+    w->raw=take(s,(size_t)n-2*(size_t)(n/L));w->states=take(s,(size_t)(n/L)*4);w->off=take(s,(size_t)warps*4);w->lut=take(s,sizeof dec);w->stream=take(s,(size_t)length*2+2);
+    w->bytes=s->used-used;
+    CU(cuMemcpyHtoD(w->off,off,(size_t)warps*4));CU(cuMemcpyHtoD(w->lut,dec,sizeof dec));free(off);flag=1;
+    launch(f_encode,q,n/L,128,in,n,L,base,enc,counts,escapes,w->off,w->stream,w->states,w->raw,flag);
+    int bad=0;CU(cuMemsetD32(tmp,0,1));launch(f_verify,q,n/L,128,w->raw,w->states,w->off,w->stream,w->lut,in,n,L,tmp);CU(cuMemcpyDtoH(&bad,tmp,4));
+    if(bad)GGML_ABORT("rans: %d weights did not survive compression",bad);
+    CU(cuMemFree(in));CU(cuMemFree(tmp));
+    s->plain+=size;if(size<=STAGED&&size>largest_staged)largest_staged=size;
+}
+
+// ---- buffer
+static Weight* weight(const ggml_tensor* t){return (Weight*)t->extra;}
+static void buffer_free(ggml_backend_buffer_t b){
+    Store* s=(Store*)b->context;use();
+    for(int i=0;i<s->n_chunks;i++){CU(cuMemUnmap(s->base+CHUNK*i,CHUNK));CU(cuMemRelease(s->chunks[i]));}
+    CU(cuMemAddressFree(s->base,s->reserved));free(s->chunks);free(s->weights);free(s);
+}
+static void* buffer_base(ggml_backend_buffer_t b){return (void*)((Store*)b->context)->base;}
+static void buffer_set(ggml_backend_buffer_t b,ggml_tensor* t,const void* data,size_t offset,size_t size){
+    Store* s=(Store*)b->context;Weight* w=weight(t);size_t all=(size_t)w->n*2;
+    if(w->bytes)GGML_ABORT("rans: %s was already compressed",t->name);
+    if(size==all)compress(s,w,data);
+    else{ // the loader may send a tensor in pieces
+        if(!w->pending)w->pending=(char*)malloc(all);
+        memcpy(w->pending+offset,data,size);w->received+=size;
+        if(w->received<all)return;
+        compress(s,w,w->pending);free(w->pending);w->pending=NULL;
+    }
+    b->size=s->mapped;
+    for(int i=0;i<s->count;i++)if(!s->weights[i].bytes)return;
+    SAY("rans: %d BF16 matrices compressed and checked, %.0f MB -> %.0f MB (%.2f bits per weight)\n",s->count,s->plain/1e6,s->used/1e6,16.0*s->used/s->plain);
+}
+static void buffer_get(ggml_backend_buffer_t b,const ggml_tensor* t,void* data,size_t offset,size_t size){
+    (void)b;Weight* w=weight(t);use();CUdeviceptr out;int zero=0,warps=w->n/(32*w->L);CU(cuMemAlloc(&out,(size_t)w->n*2));
+    launch(f_decode,(CUstream)NULL,w->n/w->L,128,w->raw,w->states,w->off,w->stream,w->lut,out,w->n,w->L,zero,warps);
+    CU(cuMemcpyDtoH(data,out+offset,size));CU(cuMemFree(out));
+}
+static void buffer_clear(ggml_backend_buffer_t,uint8_t){}
+static const ggml_backend_buffer_i buffer_i={buffer_free,buffer_base,NULL,NULL,buffer_set,buffer_get,NULL,NULL,NULL,buffer_clear,NULL,NULL,NULL,NULL};
+
+static const char* buft_name(ggml_backend_buffer_type_t){return "RANS0";}
+static size_t buft_align(ggml_backend_buffer_type_t){return 256;}
+static size_t buft_size(ggml_backend_buffer_type_t,const ggml_tensor* t){return ggml_nbytes(t);}
+static size_t buft_size_n(ggml_backend_buffer_type_t,ggml_tensor** t,int n){ // a guess until the data arrives: 11 of 16 bits
+    size_t s=0;for(int i=0;i<n;i++)s+=ggml_nbytes(t[i]);
+    return s/16*11+CHUNK;
+}
+static ggml_backend_buffer_t buft_alloc(ggml_backend_buffer_type_t,size_t){return NULL;} // only whole lists of weights
+static ggml_backend_buffer_t buft_alloc_n(ggml_backend_buffer_type_t bt,ggml_tensor** t,int n){
+    use();size_t total=0;for(int i=0;i<n;i++){if(!lane_words(t[i]))return NULL;total+=(ggml_nbytes(t[i])+255)&~(size_t)255;}
+    Store* s=(Store*)malloc(sizeof(Store));memset(s,0,sizeof *s);
+    s->reserved=(total+total/8+2*CHUNK-1)/CHUNK*CHUNK;CU(cuMemAddressReserve(&s->base,s->reserved,0,0,0));
+    s->chunks=(CUmemGenericAllocationHandle*)malloc(s->reserved/CHUNK*sizeof(CUmemGenericAllocationHandle));
+    s->weights=(Weight*)malloc(n*sizeof(Weight));memset(s->weights,0,n*sizeof(Weight));s->count=n;
+    ggml_backend_buffer_t b=ggml_backend_buffer_init(bt,buffer_i,s,s->reserved);
+    // Tensor addresses are only labels inside the reserved range; the compressed parts live elsewhere in it.
+    size_t at=0;
+    for(int i=0;i<n;i++){
+        Weight* w=s->weights+i;w->cols=(int)t[i]->ne[0];w->rows=(int)t[i]->ne[1];w->n=w->cols*w->rows;w->L=lane_words(t[i]);
+        if(ggml_backend_tensor_alloc(b,t[i],(char*)s->base+at)!=GGML_STATUS_SUCCESS){ggml_backend_buffer_free(b);return NULL;}
+        t[i]->extra=w;at+=(ggml_nbytes(t[i])+255)&~(size_t)255;
+    }
+    b->size=buft_size_n(bt,t,n);return b;
+}
+ggml_backend_buffer_type buft_={{buft_name,buft_alloc,buft_alloc_n,buft_align,NULL,buft_size,buft_size_n,NULL},&device_,NULL};
+
+// ---- running graphs
+// Repeated graphs (one per generated token) are recorded once and replayed, as the CUDA backend does by itself. Its
+// stream joins our recording when it waits for an event recorded on ours, so one CUDA graph holds the work of both
+// and the hand-overs between them cost nothing when it is replayed.
+struct Recording{uint64_t key,used;CUgraphExec exec;};
+static const int RECORDINGS=8;
+struct Runner{ggml_backend_t in;CUstream q;ggml_backend_event_t ev,outside,inside;ggml_backend_buffer_t scratch;bool ours;
+ uint64_t uid,uid_key,last,clock;Recording kept[RECORDINGS];};
+static Runner* runner(ggml_backend_t b){return (Runner*)b->context;}
+static bool ours(const ggml_tensor* t){return t->op==GGML_OP_MUL_MAT&&t->src[0]->buffer&&t->src[0]->buffer->buft==&buft_;}
+static void to_ours(Runner* r){ // our stream continues after everything queued on the CUDA backend's stream
+    if(r->ours)return;
+    ggml_backend_event_record(r->ev,r->in);CU(cuStreamWaitEvent(r->q,(CUevent)r->ev->context,0));r->ours=true;
+}
+static void to_inner(Runner* r){
+    if(!r->ours)return;
+    CU(cuEventRecord((CUevent)r->ev->context,r->q));ggml_backend_event_wait(r->in,r->ev);r->ours=false;
+}
+// The CUDA backend starts a recording of its own when it sees the same nodes twice, which would fail inside ours.
+// Changing an unused byte of the first node makes every slice look new to it.
+static void unseen(ggml_tensor* t){t->padding[0]++;}
+static ggml_status run(Runner* r,ggml_cgraph* g,int from,int to){
+    ggml_cgraph v=*g;v.size=0;v.n_leafs=0;v.nodes=g->nodes+from;v.n_nodes=to-from;v.grads=NULL;v.grad_accs=NULL;v.leafs=NULL;v.uid=0;unseen(v.nodes[0]);
+    return r->in->iface.graph_compute(r->in,&v);
+}
+static ggml_status multiply(Runner* r,ggml_cgraph* g,ggml_tensor* t){
+    const Weight* w=weight(t->src[0]);const ggml_tensor* x=t->src[1];i64 N=x->ne[1]*x->ne[2]*x->ne[3];size_t size=(size_t)w->n*2;
+    to_ours(r);
+    if(N>GROUP&&size<=STAGED&&r->scratch){ // decode once, then the CUDA backend's own batched product
+        CUdeviceptr out=(CUdeviceptr)ggml_backend_buffer_get_base(r->scratch);int zero=0,warps=w->n/(32*w->L);
+        launch(f_decode,r->q,w->n/w->L,128,w->raw,w->states,w->off,w->stream,w->lut,out,w->n,w->L,zero,warps);
+        to_inner(r);
+        ggml_tensor m=*t->src[0],p=*t,*node=&p;m.buffer=r->scratch;m.data=(void*)out;m.extra=NULL;p.src[0]=&m;static char turn;p.padding[0]=++turn;
+        ggml_cgraph v=*g;v.size=0;v.n_leafs=0;v.nodes=&node;v.n_nodes=1;v.grads=NULL;v.grad_accs=NULL;v.leafs=NULL;v.uid=0;
+        return r->in->iface.graph_compute(r->in,&v);
+    }
+    for(i64 at=0;at<N;at+=GROUP){
+        int T=(int)(N-at<GROUP?N-at:GROUP);CUdeviceptr in=(CUdeviceptr)x->data+at*w->cols*4,out=(CUdeviceptr)t->data+at*w->rows*4;
+        launch(f_dots[T],r->q,w->n/w->L,128,w->raw,w->states,w->off,w->stream,w->lut,w->n,w->L,w->cols,in,out);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+static ggml_status walk(Runner* r,ggml_cgraph* g){
+    int from=0;
+    for(int i=0;i<=g->n_nodes;i++){
+        if(i<g->n_nodes&&!ours(g->nodes[i]))continue;
+        if(i>from){to_inner(r);ggml_status s=run(r,g,from,i);if(s!=GGML_STATUS_SUCCESS)return s;}
+        from=i+1;
+        if(i<g->n_nodes&&(g->nodes[i]->flags&GGML_TENSOR_FLAG_COMPUTE)){ggml_status s=multiply(r,g,g->nodes[i]);if(s!=GGML_STATUS_SUCCESS)return s;}
+    }
+    return GGML_STATUS_SUCCESS;
+}
+// Everything that decides what the GPU would do: operations, sizes, addresses and settings.
+static uint64_t fingerprint(const ggml_cgraph* g){
+    uint64_t h=1469598103934665603ull;
+    auto add=[&](const void* p,size_t n){const uint64_t* v=(const uint64_t*)p;for(size_t i=0;i<n/8;i++){h=(h^v[i])*0x9e3779b97f4a7c15ull;h^=h>>29;}};
+    for(int i=0;i<g->n_nodes;i++){
+        const ggml_tensor* t=g->nodes[i];uint64_t k[3]={(uint64_t)t->op|(uint64_t)t->type<<32,(uint64_t)t->flags,(uint64_t)t->data};
+        add(k,sizeof k);add(t->ne,sizeof t->ne);add(t->nb,sizeof t->nb);add(t->op_params,sizeof t->op_params);
+        for(int j=0;j<GGML_MAX_SRC;j++){const ggml_tensor* x=t->src[j];if(!x)continue;uint64_t q[3]={(uint64_t)j|(uint64_t)x->type<<32,(uint64_t)x->data,(uint64_t)x->buffer};add(q,sizeof q);add(x->ne,sizeof x->ne);add(x->nb,sizeof x->nb);}
+    }
+    return h?h:1;
+}
+static ggml_status b_compute(ggml_backend_t b,ggml_cgraph* g){
+    Runner* r=runner(b);use();static const bool replay=!getenv("RANS_NO_GRAPHS");
+    bool any=false;for(int i=0;i<g->n_nodes&&!any;i++)any=ours(g->nodes[i]);
+    if(!any){ggml_backend_t in=r->in;return in->iface.graph_compute(in,g);} // nothing of ours: exactly as without us
+    if(!replay){r->ev=r->outside;ggml_status s=walk(r,g);to_inner(r);return s;}
+    uint64_t key=g->uid&&g->uid==r->uid?r->uid_key:fingerprint(g);r->uid=g->uid;r->uid_key=key;r->clock++;
+    Recording* k=NULL;for(Recording& x:r->kept)if(x.key==key)k=&x;
+    if(!k&&r->last!=key){r->last=key;r->ev=r->outside;ggml_status s=walk(r,g);to_inner(r);return s;} // record on second sight
+    r->last=key;
+    if(!k){
+        k=r->kept;for(Recording& x:r->kept)if(x.used<k->used)k=&x;
+        if(k->key){ggml_backend_synchronize(r->in);CU(cuGraphExecDestroy(k->exec));k->key=0;}
+        CUgraph graph;r->ev=r->inside;r->ours=true;CU(cuStreamBeginCapture(r->q,CU_STREAM_CAPTURE_MODE_RELAXED));
+        ggml_status s=walk(r,g);to_ours(r);r->ours=false;CU(cuStreamEndCapture(r->q,&graph));
+        if(s!=GGML_STATUS_SUCCESS){cuGraphDestroy(graph);return s;}
+        CU(cuGraphInstantiate(&k->exec,graph,0));CU(cuGraphDestroy(graph));k->key=key;
+    }
+    k->used=r->clock;r->ev=r->outside;to_ours(r);CU(cuGraphLaunch(k->exec,r->q));to_inner(r);return GGML_STATUS_SUCCESS;
+}
+static const ggml_tensor* root(const ggml_tensor* t){return t->view_src?t->view_src:t;}
+static void b_optimize(ggml_backend_t b,ggml_cgraph* g,ggml_backend_graph_optimize_params* p){
+    // Bring our products next to each other where nothing between them matters, so fewer hand-overs are needed.
+    for(int i=0;i<g->n_nodes;i++){
+        if(!ours(g->nodes[i]))continue;
+        int at=i+1;
+        for(int j=at;j<g->n_nodes&&j<i+32;j++){
+            ggml_tensor* t=g->nodes[j];if(!ours(t))continue;
+            bool free_=true;for(int k=at;k<j&&free_;k++){const ggml_tensor* m=g->nodes[k];free_=m!=t->src[1]&&m!=root(t->src[1])&&root(m)!=root(t->src[1]);}
+            if(!free_)continue;
+            for(int k=j;k>at;k--)g->nodes[k]=g->nodes[k-1];
+            g->nodes[at++]=t;
+        }
+        i=at-1;
+    }
+    ggml_backend_t in=runner(b)->in;if(in->iface.graph_optimize)in->iface.graph_optimize(in,g,p);
+}
+static const char* b_name(ggml_backend_t){return "RANS0";}
+static void b_free(ggml_backend_t b){
+    Runner* r=runner(b);use();ggml_backend_synchronize(r->in);
+    if(r->scratch)ggml_backend_buffer_free(r->scratch);
+    for(Recording& x:r->kept)if(x.key)CU(cuGraphExecDestroy(x.exec));
+    ggml_backend_event_free(r->outside);ggml_backend_event_free(r->inside);CU(cuStreamDestroy(r->q));ggml_backend_free(r->in);free(r);free(b);
+}
+#define IN runner(b)->in
+static void b_set(ggml_backend_t b,ggml_tensor* t,const void* d,size_t o,size_t s){IN->iface.set_tensor_async(IN,t,d,o,s);}
+static void b_get(ggml_backend_t b,const ggml_tensor* t,void* d,size_t o,size_t s){IN->iface.get_tensor_async(IN,t,d,o,s);}
+static void b_set2(ggml_backend_t b,ggml_tensor* t,const void* d,size_t o,size_t s,size_t n,size_t st,size_t sd){IN->iface.set_tensor_2d_async(IN,t,d,o,s,n,st,sd);}
+static void b_get2(ggml_backend_t b,const ggml_tensor* t,void* d,size_t o,size_t s,size_t n,size_t st,size_t sd){IN->iface.get_tensor_2d_async(IN,t,d,o,s,n,st,sd);}
+static ggml_backend_t open_(ggml_backend_t b){return b->iface.get_name==b_name?IN:b;}
+static bool b_copy(ggml_backend_t from,ggml_backend_t to,const ggml_tensor* s,ggml_tensor* d){ggml_backend_t f=open_(from),t=open_(to);return t->iface.cpy_tensor_async&&t->iface.cpy_tensor_async(f,t,s,d);}
+static void b_sync(ggml_backend_t b){IN->iface.synchronize(IN);}
+static void b_record(ggml_backend_t b,ggml_backend_event_t e){IN->iface.event_record(IN,e);}
+static void b_wait(ggml_backend_t b,ggml_backend_event_t e){IN->iface.event_wait(IN,e);}
+static ggml_guid guid_={0x72,0x41,0x4e,0x53,0x1c,0x5e,0x4b,0x0d,0x9a,0x37,0x66,0x02,0xe1,0x8f,0x20,0x26};
+
+// ---- device: CUDA0 with one more buffer type
+static const char* d_name(ggml_backend_dev_t){return "RANS0";}
+static const char* d_about(ggml_backend_dev_t){return ggml_backend_dev_description(inner);}
+static void d_memory(ggml_backend_dev_t,size_t* f,size_t* t){ggml_backend_dev_memory(inner,f,t);}
+static enum ggml_backend_dev_type d_type(ggml_backend_dev_t){return ggml_backend_dev_type(inner);}
+static void d_props(ggml_backend_dev_t,ggml_backend_dev_props* p){ggml_backend_dev_get_props(inner,p);p->name="RANS0";}
+static ggml_backend_t d_init(ggml_backend_dev_t,const char* params){
+    use();ggml_backend_t in=ggml_backend_dev_init(inner,params);if(!in)return NULL;
+    Runner* r=(Runner*)malloc(sizeof(Runner));memset(r,0,sizeof *r);r->in=in;CU(cuStreamCreate(&r->q,0));r->ev=r->outside=ggml_backend_event_new(inner);r->inside=ggml_backend_event_new(inner);
+    if(largest_staged)r->scratch=ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(inner),largest_staged);
+    ggml_backend_t b=(ggml_backend_t)malloc(sizeof(ggml_backend));memset(b,0,sizeof *b);b->guid=&guid_;b->device=&device_;b->context=r;
+    const ggml_backend_i& i=in->iface;ggml_backend_i& o=b->iface;o.get_name=b_name;o.free=b_free;
+    if(i.set_tensor_async)o.set_tensor_async=b_set;
+    if(i.get_tensor_async)o.get_tensor_async=b_get;
+    if(i.set_tensor_2d_async)o.set_tensor_2d_async=b_set2;
+    if(i.get_tensor_2d_async)o.get_tensor_2d_async=b_get2;
+    if(i.cpy_tensor_async)o.cpy_tensor_async=b_copy;
+    if(i.synchronize)o.synchronize=b_sync;
+    if(i.event_record)o.event_record=b_record;
+    if(i.event_wait)o.event_wait=b_wait;
+    o.graph_compute=b_compute;o.graph_optimize=b_optimize;return b;
+}
+static ggml_backend_buffer_type_t d_buft(ggml_backend_dev_t){return ggml_backend_dev_buffer_type(inner);}
+static ggml_backend_buffer_type_t d_host(ggml_backend_dev_t){return ggml_backend_dev_host_buffer_type(inner);}
+static bool d_op(ggml_backend_dev_t,const ggml_tensor* t){
+    for(int i=0;i<GGML_MAX_SRC;i++){
+        const ggml_tensor* s=t->src[i];if(!s||!s->buffer||s->buffer->buft!=&buft_)continue;
+        const ggml_tensor* x=t->src[1];
+        return t->op==GGML_OP_MUL_MAT&&i==0&&lane_words(s)&&x->type==GGML_TYPE_F32&&t->type==GGML_TYPE_F32&&ggml_is_contiguous(x)&&ggml_is_contiguous(t);
+    }
+    // While choosing where a weight goes, llama.cpp tries each buffer type with an empty buffer, the default one
+    // first. Declining it there for matrices we can compress makes it pick ours.
+    if(t->op==GGML_OP_MUL_MAT&&t->src[0]->buffer&&t->src[0]->buffer->size==0&&!t->src[0]->data&&lane_words(t->src[0])&&!getenv("RANS_OFF"))return false;
+    return ggml_backend_dev_supports_op(inner,t);
+}
+static bool d_supports(ggml_backend_dev_t,ggml_backend_buffer_type_t b){return b==&buft_||ggml_backend_dev_supports_buft(inner,b);}
+static bool d_offload(ggml_backend_dev_t,const ggml_tensor* t){return ggml_backend_dev_offload_op(inner,t);}
+static ggml_backend_event_t d_event(ggml_backend_dev_t){return ggml_backend_event_new(inner);}
+static void d_event_free(ggml_backend_dev_t,ggml_backend_event_t e){ggml_backend_event_free(e);}
+static void d_event_sync(ggml_backend_dev_t,ggml_backend_event_t e){ggml_backend_event_synchronize(e);}
+ggml_backend_device device_={{d_name,d_about,d_memory,d_type,d_props,d_init,d_buft,d_host,NULL,d_op,d_supports,d_offload,d_event,d_event_free,d_event_sync},&reg_,NULL};
+
+static ggml_backend_buffer_type_t* extra(ggml_backend_dev_t){static ggml_backend_buffer_type_t list[]={&buft_,NULL};return list;}
+static const char* r_name(ggml_backend_reg_t){return "RANS";}
+static size_t r_count(ggml_backend_reg_t){return inner?1:0;}
+static ggml_backend_dev_t r_device(ggml_backend_reg_t,size_t){return &device_;}
+static void* r_proc(ggml_backend_reg_t,const char* name){
+    if(!strcmp(name,"ggml_backend_dev_get_extra_bufts"))return (void*)extra;
+    return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(inner),name);
+}
+ggml_backend_reg reg_={GGML_BACKEND_API_VERSION,{r_name,r_count,r_device,r_proc},NULL};
+extern "C" __declspec(dllexport) ggml_backend_reg_t ggml_backend_init(void){inner=ggml_backend_dev_by_name("CUDA0");return inner?&reg_:NULL;}
