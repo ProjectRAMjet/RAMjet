@@ -15,12 +15,18 @@ class Kernel(Call):
 def quantize(w):
     """BF16 matrix to FP8 bytes and one FP32 scale per row."""
     w=w.float();s=(w.abs().amax(1)/448).clamp_min(1e-30);return (w/s[:,None]).to(t.float8_e4m3fn).view(t.uint8),s
+def quantize_blocks(w):
+    """BF16 matrix to FP8 bytes and one FP32 scale per 128 x 128 block, the layout of Qwen's FP8 checkpoints."""
+    r,c_=w.shape;w=w.float();s=w.abs().view(r//128,128,c_//128,128).amax((1,3))/448;s[s==0]=1;return (w/spread(s)).to(t.float8_e4m3fn).view(t.uint8),s
+def spread(s):return s.repeat_interleave(128,0).repeat_interleave(128,1)
+def values(q,s):return q.view(t.float8_e4m3fn).float().mul_(s[:,None] if s.dim()==1 else spread(s)) # FP8 to FP32
 class Plain:
     """x is one BF16 vector; returns one BF16 vector."""
     def __init__(s,q,scale,K=1):
         s.rows,s.cols=q.shape;s.K=K;s.G=s.cols//256//K;assert s.cols==256*s.G*K and K in (1,2,4)
-        s.warps=s.rows*K;s.scale=scale;s.x=P();s.y=P();s.setup(q)
-    def setup(s,q):s.q=q;s.bytes=q.nbytes;s.call=Kernel('fplain',s.warps*32,128,q,s.warps,s.G,s.K,s.scale,s.x,s.y)
+        s.warps=s.rows*K;s.scale=scale;s.b='' if scale.dim()==1 else 'b';assert scale.shape==((s.rows,) if not s.b else (s.rows//128,s.cols//128)) and scale.dtype==t.float32
+        s.x=P();s.y=P();s.setup(q)
+    def setup(s,q):s.q=q;s.bytes=q.nbytes;s.call=Kernel('fplain'+s.b,s.warps*32,128,q,s.warps,s.G,s.K,s.scale,s.x,s.y)
     def __call__(s,x):y=empty(s.rows,t.bfloat16);s.x.value=x.data_ptr();s.y.value=y.data_ptr();s.call();return y
 class Coded(Plain):
     def __init__(s,q,scale,K=1,bits=64):s.bits=bits;super().__init__(q,scale,K)
@@ -30,7 +36,7 @@ class Coded(Plain):
         e(None,None,None,None,None,0);end=count.cumsum(0,dtype=t.int32);s.off=end-count
         s.stream=empty(int(end[-1]),t.int32 if big else t.int16);s.states=empty(W*32,t.int64 if big else t.int32);s.raw=empty(W*32*(G-1));s.tail=None if big else empty(W*32,t.int16)
         e(s.off,s.stream,s.states,s.raw,s.tail,1);s.parts=[s.raw,s.tail,s.states,s.off,s.stream,s.lut];s.bytes=sum(v.nbytes for v in s.parts if v is not None)
-        s.call=Kernel('fdot%d'%s.bits,W*32,128,*s.parts,W,G,s.K,s.scale,s.x,s.y)
+        s.call=Kernel('fdot%s%d'%(s.b,s.bits),W*32,128,*s.parts,W,G,s.K,s.scale,s.x,s.y)
     def get(s):
         o=empty((s.rows,s.cols),t.uint8);bad=empty(1).zero_();Kernel('fdec%d'%s.bits,s.warps*32,128,*s.parts,s.warps,s.G,o,bad)();assert int(bad)==0,int(bad);return o
 def quantize_to(w,k):
@@ -43,7 +49,7 @@ class Wide(Coded):
     """FP8-style coding plus X = 1 or 2 more mantissa bits per weight."""
     def __init__(s,q,extra,scale,X,K=1):s.extra=extra;s.X=X;super().__init__(q,scale,K,64)
     def setup(s,q):
-        super().setup(q);X=s.X;R=4//X;G=s.G;v=s.extra.view(s.warps,G,32,4,2).long();s.extra=None
+        assert not s.b;super().setup(q);X=s.X;R=4//X;G=s.G;v=s.extra.view(s.warps,G,32,4,2).long();s.extra=None
         z=t.zeros(s.warps,-(-G//R),32,device='cuda',dtype=t.long)
         for g in range(G):
             for j in range(4):
@@ -61,21 +67,30 @@ def test():
             if q.shape[1]%(256*K):continue
             a=Plain(fin,s,K)(x);assert float((a.double()-exact).abs().max())<=.01*float(exact.abs().max()),(name,K)
             for bits in (32,64):assert t.equal(Coded(q,s,K,bits).get(),q) and t.equal(Coded(fin,s,K,bits)(x),a),(name,K,bits) # NaN bytes too
+    for rows,cols in ((1024,2560),(2560,4096),(256,9728),(128,512)):
+        w=(t.randn(rows,cols,device='cuda',generator=g)*spread(t.exp(2*t.randn(rows//128,cols//128,device='cuda',generator=g)))*.01).bfloat16();w[:128,128:256]=0 # blocks of very different size
+        q,s=quantize_blocks(w);x=t.randn(cols,device='cuda',dtype=t.bfloat16);exact=values(q,s).double()@x.double()
+        for K in (1,2,4):
+            if cols%(256*K):continue
+            a=Plain(q,s,K)(x);assert float((a.double()-exact).abs().max())<=.005*float(exact.abs().max()),(rows,cols,K)
+            for bits in (32,64):z=Coded(q,s,K,bits);assert t.equal(z.get(),q) and t.equal(z(x),a),(rows,cols,K,bits)
     w=t.randn(512,2560,device='cuda',generator=g).mul(.03).bfloat16();x=t.randn(2560,device='cuda',dtype=t.bfloat16)
     for k in (3,4,5):
         b,e,s=quantize_to(w,k);mag=(b&127).long()<<(k-3)|e;ef=mag>>k;m=(mag&(2**k-1)).double()
         v=t.where(ef>0,(1+m/2**k)*t.exp2(ef.double()-7),m/2**k/64)*t.where(b>127,-1.,1.)*s.double()[:,None];assert float((v-w).norm()/w.double().norm())<.27/2**k
         y=(Wide(b,e,s,k-3) if k>3 else Coded(b,s))(x).double();r=v@x.double();assert float((y-r).abs().mean()/r.abs().mean())<.003,k
     print('round trips ok')
-def race():
+PLAIN='plain FP8'
+def race(seconds=45):
+    """All matrices of five layers in FP8 with block scales, in 4 mantissa bits with row scales, and in BF16."""
     from model import span
     f=Checkpoint();N=5;X={n:t.randn(n,device='cuda',dtype=t.bfloat16) for n in (2560,4096,9728)};jobs={};size={};count=0
     def add(k,p,x,b):jobs.setdefault(k,[]).append((p,x));size[k]=size.get(k,0)+b
     for i in range(N):
         G=lambda k:t.cat([f.get_tensor(f'model.layers.{i*7}.{n}_proj.weight').cuda() for n in k.split()])
         for w,K in [(G('self_attn.q self_attn.k self_attn.v'),1),(G('self_attn.o'),2),(G('mlp.gate mlp.up'),1),(G('mlp.down'),2)]:
-            x=X[w.shape[1]];count+=w.numel();b,s=quantize(w);p=Plain(b,s,K);add('plain FP8',p,x,b.nbytes);z=Coded(b,s,K);assert t.equal(z.get(),b) and t.equal(z(x),p(x));add('rANS FP8',z,x,z.bytes)
-            for k in (4,5):b,e,s=quantize_to(w,k);z=Wide(b,e,s,k-3,K);add('rANS E4M%d'%k,z,x,z.bytes)
+            x=X[w.shape[1]];count+=w.numel();b,s=quantize_blocks(w);p=Plain(b,s,K);add(PLAIN,p,x,b.nbytes+s.nbytes);z=Coded(b,s,K);assert t.equal(z.get(),b) and t.equal(z(x),p(x));add('rANS FP8',z,x,z.bytes+s.nbytes)
+            b,e,s=quantize_to(w,4);z=Wide(b,e,s,1,K);add('rANS E4M4',z,x,z.bytes);add('BF16',lambda x,w=w:F.linear(x,w),x,w.nbytes)
             p=Packed(w,span('',w.shape[1],'fused'));add('rANS BF16',lambda x,p=p:p.get(x=x),x,p.bytes)
         del w;gc.collect()
     clocks=Clocks()
@@ -84,13 +99,16 @@ def race():
         for _ in range(n):
             for p,x in l:p(x)
         b.record();b.synchronize();return a.elapsed_time(b)/n/N
-    s=time.perf_counter()
-    while time.perf_counter()-s<20:run(jobs['rANS E4M5'],40)
-    r={k:[] for k in jobs};m={k:[] for k in jobs}
-    for _ in range(7):
-        for k,l in jobs.items():s=time.perf_counter();r[k].append(run(l,50));m[k]+=clocks.since(s)
-    base=r['plain FP8']
-    for k in jobs:v=statistics.median(r[k]);print('%-10s %.4f ms per layer (%.4f-%.4f) %+6.1f%% vs plain FP8, faster in %d of 7 | %.3f bits per weight | SM %.0f MHz'%(k,v,min(r[k]),max(r[k]),100*(v/statistics.median(base)-1),sum(a<b for a,b in zip(r[k],base)),size[k]*8/count,statistics.median(m[k])))
+    # A hot laptop keeps changing its memory clock, so only samples at the same clocks are compared.
+    got={};s=time.perf_counter()
+    while time.perf_counter()-s<seconds:
+        for k,l in jobs.items():
+            a=clocks.now();v=run(l,20)
+            if clocks.now()==a:got.setdefault(a,{}).setdefault(k,[]).append(v)
     clocks.done.set()
+    for (sm,mem),r in sorted(got.items(),reverse=True):
+        if set(r)!=set(jobs) or min(map(len,r.values()))<5:continue
+        base=statistics.median(r[PLAIN]);print('core %d MHz, memory %d MHz'%(sm,mem))
+        for k in jobs:v=statistics.median(r[k]);q=statistics.quantiles(r[k],n=10);print('  %-10s %.4f ms per layer (10-90%%: %.4f-%.4f, %3d samples)  %+6.1f%% vs plain FP8 | %.3f bits per weight'%(k,v,q[0],q[-1],len(r[k]),100*(v/base-1),size[k]*8/count))
 if __name__=='__main__':
     with t.cuda.stream(t.cuda.Stream()),t.inference_mode():test();race()

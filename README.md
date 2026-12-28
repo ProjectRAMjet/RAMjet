@@ -27,6 +27,7 @@ Each BF16 word is split into one literal byte (sign in bit 7, seven mantissa bit
 - File: store.py packs one tensor at a time and writes safetensors. store.load builds the model on the meta device and copies all tensors into one CUDA allocation, so the full model is never expanded and allocator slack is avoided. Metadata names the symbol split (CODEC), so another split can be added without misreading old files. Format 3 files load as they are. Files from the two formats before that (one exponent per symbol) are checked and converted on load.
 - PyTorch: the Compressed module owns all compressed data in one registered buffer. state_dict, load_state_dict, .cpu(), .cuda() and deepcopy work; kernel arguments are rebuilt on the next use. Decoding requires CUDA, and weights get no gradients.
 
+FP8 prototype: fp8.cu, fp8.py, fp8_model.py and fp8_accuracy.py code FP8 weights the same way, with one scale per row or per 128 x 128 block. Results in fp8.log. It is separate from store.py and does not read FP8 checkpoints yet.
 ## Interpret results
 Speed against native depends on temperature, because decoding leans on the GPU core clock more than native inference does. This laptop throttles under load, from about 2400 to 1605 MHz. Short tests, including model.log, mix both states; prefer generate.log. It uses a static KV cache that advances for 64 steps inside one replayed CUDA graph. Sustained rows are timed after 25 s of load. GPU ms per step:
 
@@ -67,7 +68,7 @@ What changed in format 4: matrices that multiply the same input are stacked and 
 
 fast.py is optional and helps native too: one kernel per RMS normalization, and attention without the per-step copy of the KV cache, which is most of the gain at long contexts. Logits error against FP32 on 0.6B is the same with and without these changes, to within noise.
 
-An earlier run in generate-4b.log shows 39.2 ms for all layers at 128 tokens. The same command later gave 33.2 ms. Step time is proportional to layer count, so the first figure was a temporary slow state of the laptop. Compare only numbers taken in one alternating run.
+An earlier run in generate-4b.log shows 39.2 ms for all layers at 128 tokens, and the same command later gave 33.2 ms. The likely cause is memory throttling: from about 75 C this laptop lowers its memory clock from 8001 to 7001 or 6001 MHz, which costs up to a quarter of the bandwidth, even with the core clock locked. generate.py now logs both clocks. With the core locked at 1605 MHz, matrix work per 4B layer takes 0.643 ms with rANS against 0.825 native at 8001 MHz, and 0.796 against 1.098 at 6001 MHz (fp8.log). Compare only numbers taken in one alternating run.
 
 Tried and dropped: 64-bit states with 32-bit refills (about 1% larger, no reliable gain once reads are cold), a decode table in shared memory (slower), reading literals ahead (no gain). On the big matrices the decoder already reads at 85 to 95% of the bandwidth native inference gets. Benchmarks that repeat one matrix are misleading here: compressed matrices partly fit the 32 MB L2 cache, while in a model every read is cold. That includes micro.log.
 

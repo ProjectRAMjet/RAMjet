@@ -21,18 +21,23 @@ from transformers import StaticCache
 import argparse,contextlib,threading
 STEPS=64
 class Clocks:
-    """Samples the GPU core clock. Decoding depends on it far more than native inference does.
+    """Samples the GPU core and memory clocks. Decoding depends on the core, native inference on memory, and a
+    hot laptop lowers both: a core clock lock does not stop the memory from dropping to 7001 or 6001 MHz.
     Reads NVML from a thread of this process, so nothing is left running however the process ends."""
     def __init__(self):
         self.seen=[];self.nv=c.CDLL('nvml.dll');self.gpu=P();self.done=threading.Event()
         uuid='GPU-'+str(t.cuda.get_device_properties(DEVICE).uuid)
         if self.nv.nvmlInit_v2() or self.nv.nvmlDeviceGetHandleByUUID(uuid.encode(),c.byref(self.gpu)):raise RuntimeError('NVML cannot find '+uuid)
         threading.Thread(target=self.read,daemon=True).start()
+    def now(self):
+        """(core MHz, memory MHz)"""
+        a,b=U(),U()
+        if self.nv.nvmlDeviceGetClockInfo(self.gpu,1,c.byref(a)) or self.nv.nvmlDeviceGetClockInfo(self.gpu,2,c.byref(b)):raise RuntimeError('NVML cannot read the clocks')
+        return a.value,b.value
     def read(self):
-        v=U()
-        while not self.done.wait(.1):
-            if not self.nv.nvmlDeviceGetClockInfo(self.gpu,1,c.byref(v)):self.seen.append((time.perf_counter(),v.value)) # 1: SM clock
-    def since(self,start):return [v for at,v in list(self.seen) if at>=start]
+        while not self.done.wait(.1):self.seen.append((time.perf_counter(),*self.now()))
+    def since(self,start):return [v for at,v,_ in list(self.seen) if at>=start]
+    def memory(self,start):return [v for at,_,v in list(self.seen) if at>=start]
 class Generator:
     """One model at one context length. The graph reads and updates token and position in place."""
     def __init__(self,m,ids):
@@ -96,7 +101,7 @@ def main():
             s=time.perf_counter()
             while not a.rest and time.perf_counter()-s<a.warm:
                 for k in gen:gen[k].run(gen[k].graph.replay)
-            mhz={};rows={(k,h):[] for k in gen for h in ('eager','graph')};tokens={}
+            mhz={};mem={};rows={(k,h):[] for k in gen for h in ('eager','graph')};tokens={}
             for h,rounds in (('graph',a.rounds),('eager',0 if a.rest else min(a.rounds,3))): # apart, so slow eager runs do not idle the GPU
                 for r in range(rounds+1): # first round is warmup
                     order=list(gen);order=order[r%len(order):]+order[:r%len(order)]
@@ -104,12 +109,12 @@ def main():
                         if a.rest and h=='graph':time.sleep(a.rest);gen[k].run(gen[k].graph.replay) # untimed: leave the idle clock
                         s0=time.perf_counter();o,times=gen[k].run(gen[k].step if h=='eager' else gen[k].graph.replay)
                         tokens.setdefault((k,h),o);assert t.equal(tokens[k,h],o),'run to run difference'
-                        if r or rounds==0:rows[k,h].append(times);mhz.setdefault((k,h),[]).extend(clocks.since(s0+.1))
+                        if r or rounds==0:rows[k,h].append(times);mhz.setdefault((k,h),[]).extend(clocks.since(s0+.1));mem.setdefault((k,h),[]).extend(clocks.memory(s0))
             for k in gen:
                 e,g=[np.median(np.array(rows[k,h]),0) for h in ('eager','graph')]
                 a0,b0=tokens[k,'eager'],tokens[base,'eager'];same='none' if t.equal(a0,b0) else int((a0!=b0).nonzero()[0])
                 wins=sum(x[2]<y[2] for x,y in zip(rows[k,'graph'],rows[base,'graph']))
-                print(f"context {n:5} {k:9} graph GPU {g[2]:7.3f} ms  wall {g[0]:7.3f}  host {g[1]:6.3f} | SM {statistics.median(mhz[k,'graph'] or [0]):4.0f} MHz | eager wall {e[0]:7.3f} ms  issue {e[1]:7.3f} | tok/s graph {1e3/g[0]:6.1f} eager {1e3/e[0]:5.1f} | scratch MB {peak[k]:6.1f} | GPU rounds beating {base} {wins}/{a.rounds} | graph=eager tokens {t.equal(tokens[k,'graph'],tokens[k,'eager'])}, first difference from {base} {same}",flush=True)
+                print(f"context {n:5} {k:9} graph GPU {g[2]:7.3f} ms  wall {g[0]:7.3f}  host {g[1]:6.3f} | SM {statistics.median(mhz[k,'graph'] or [0]):4.0f} memory {min(mem[k,'graph'],default=0)}-{max(mem[k,'graph'],default=0)} MHz | eager wall {e[0]:7.3f} ms  issue {e[1]:7.3f} | tok/s graph {1e3/g[0]:6.1f} eager {1e3/e[0]:5.1f} | scratch MB {peak[k]:6.1f} | GPU rounds beating {base} {wins}/{a.rounds} | graph=eager tokens {t.equal(tokens[k,'graph'],tokens[k,'eager'])}, first difference from {base} {same}",flush=True)
             del gen;gc.collect();t.cuda.empty_cache()
     clocks.done.set()
 if __name__=='__main__':

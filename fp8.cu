@@ -64,28 +64,35 @@ template<class C,class ST,class WD> __device__ __forceinline__ void fdecode(ARGS
 }
 // Inputs are scaled up so products of small weights and small inputs stay normal; undone with the row scale.
 #define UP 0x1p60f
-#define MACW(s,w,y) {s=fmaf(__uint_as_float((w)<<16),__uint_as_float((y)<<16)*UP,s);s=fmaf(__uint_as_float((w)&0xffff0000u),__uint_as_float((y)&0xffff0000u)*UP,s);}
-__device__ __forceinline__ void finish(float s,int warp,int lane,int K,const float* scale,h* y){
+#define MACS(s,w,y,m) {s=fmaf(__uint_as_float((w)<<16),__uint_as_float((y)<<16)*(m),s);s=fmaf(__uint_as_float((w)&0xffff0000u),__uint_as_float((y)&0xffff0000u)*(m),s);}
+#define MACW(s,w,y) MACS(s,w,y,UP)
+// BLK=0: one scale per row, applied to the sum. BLK=1: one per 128 x 128 weights, as in Qwen's FP8 checkpoints. The
+// 8 columns a lane reads in a group are always in one block, so its scale joins the factor UP on their inputs.
+#define BLOCKS const float* bs=scale+warp/K/128*(K*G*2)+warp%K*G*2+lane/16
+template<int BLK=0> __device__ __forceinline__ void finish(float s,int warp,int lane,int K,const float* scale,h* y){
  __shared__ float part[4];int mine=threadIdx.x/32;for(int d=16;d;d>>=1)s+=__shfl_down_sync(0xffffffff,s,d);
  if(K>1){if(!lane)part[mine]=s;__syncthreads();if(lane||mine%K)return;for(int j=1;j<K;j++)s+=part[mine+j];}
- if(!lane)y[warp/K]=tobf(s*UP*scale[warp/K]);
+ if(!lane)y[warp/K]=tobf(BLK?s*UP:s*UP*scale[warp/K]);
 }
-template<class C,class ST,class WD> __device__ __forceinline__ void fdot(ARGS(ST,WD),int warps,int G,int K,const float* scale,const uint4* x,h* y){
- FLANE;if(warp>=warps)return;const uint4* v=x+warp%K*G*32+lane;float s=0;uint4 a;
- C::run(raw,tail,states,off,stream,lut,G,warp,lane,[&](int g,int j,u w){if(!j)a=v[g*32];u z=j==0?a.x:j==1?a.y:j==2?a.z:a.w;MACW(s,w,z)});
- finish(s,warp,lane,K,scale,y);
+template<int BLK,class C,class ST,class WD> __device__ __forceinline__ void fdot(ARGS(ST,WD),int warps,int G,int K,const float* scale,const uint4* x,h* y){
+ FLANE;if(warp>=warps)return;const uint4* v=x+warp%K*G*32+lane;float s=0,m=UP;uint4 a;BLOCKS;
+ C::run(raw,tail,states,off,stream,lut,G,warp,lane,[&](int g,int j,u w){if(!j){a=v[g*32];if(BLK)m=UP*bs[2*g];}u z=j==0?a.x:j==1?a.y:j==2?a.z:a.w;MACS(s,w,z,m)});
+ finish<BLK>(s,warp,lane,K,scale,y);
 }
 #define KERNELS(N,ST,WD) extern "C" __global__ void fdec##N(ARGS(ST,WD),int warps,int G,b* out,int* bad){fdecode<S##N>(raw,tail,states,off,stream,lut,warps,G,out,bad);}\
- extern "C" __global__ void fdot##N(ARGS(ST,WD),int warps,int G,int K,const float* scale,const uint4* x,h* y){fdot<S##N>(raw,tail,states,off,stream,lut,warps,G,K,scale,x,y);}
+ extern "C" __global__ void fdot##N(ARGS(ST,WD),int warps,int G,int K,const float* scale,const uint4* x,h* y){fdot<0,S##N>(raw,tail,states,off,stream,lut,warps,G,K,scale,x,y);}\
+ extern "C" __global__ void fdotb##N(ARGS(ST,WD),int warps,int G,int K,const float* scale,const uint4* x,h* y){fdot<1,S##N>(raw,tail,states,off,stream,lut,warps,G,K,scale,x,y);}
 KERNELS(32,u,h) KERNELS(64,U,u)
 // Baseline: the same dot product on plain FP8 bytes, 8 weights per load.
-extern "C" __global__ void fplain(const uint2* w,int warps,int G,int K,const float* scale,const uint4* x,h* y){
- FLANE;if(warp>=warps)return;const uint4* v=x+warp%K*G*32+lane;const uint2* p=w+(size_t)warp*G*32+lane;float s=0;
+template<int BLK> __device__ __forceinline__ void plain(const uint2* w,int warps,int G,int K,const float* scale,const uint4* x,h* y){
+ FLANE;if(warp>=warps)return;const uint4* v=x+warp%K*G*32+lane;const uint2* p=w+(size_t)warp*G*32+lane;float s=0,m=UP;BLOCKS;
  #define FP8F(a,i) __uint_as_float((((a)<<(24-8*(i)))&0x80000000u)|((((a)>>(8*(i)))&127)<<20))
- #define MACB(a,i,z) s=fmaf(FP8F(a,i),__uint_as_float((i)&1?(z)&0xffff0000u:(z)<<16)*UP,s);
- for(int g=0;g<G;g++){uint2 a=p[g*32];uint4 z=v[g*32];MACB(a.x,0,z.x) MACB(a.x,1,z.x) MACB(a.x,2,z.y) MACB(a.x,3,z.y) MACB(a.y,0,z.z) MACB(a.y,1,z.z) MACB(a.y,2,z.w) MACB(a.y,3,z.w)}
- finish(s,warp,lane,K,scale,y);
+ #define MACB(a,i,z) s=fmaf(FP8F(a,i),__uint_as_float((i)&1?(z)&0xffff0000u:(z)<<16)*m,s);
+ for(int g=0;g<G;g++){uint2 a=p[g*32];uint4 z=v[g*32];if(BLK)m=UP*bs[2*g];MACB(a.x,0,z.x) MACB(a.x,1,z.x) MACB(a.x,2,z.y) MACB(a.x,3,z.y) MACB(a.y,0,z.z) MACB(a.y,1,z.z) MACB(a.y,2,z.w) MACB(a.y,3,z.w)}
+ finish<BLK>(s,warp,lane,K,scale,y);
 }
+extern "C" __global__ void fplain(const uint2* w,int warps,int G,int K,const float* scale,const uint4* x,h* y){plain<0>(w,warps,G,K,scale,x,y);}
+extern "C" __global__ void fplainb(const uint2* w,int warps,int G,int K,const float* scale,const uint4* x,h* y){plain<1>(w,warps,G,K,scale,x,y);}
 // ---- E4M4 and E4M5: the FP8 layout above plus a plane with X more mantissa bits per weight, 16/X pairs per lane word.
 template<int X> __device__ __forceinline__ void fdotm(const u* raw,const h* tail,const U* states,const int* off,const u* stream,const u* lut,const u* more,int warps,int G,int K,const float* scale,const uint4* x,h* y){
  FLANE;if(warp>=warps)return;const int R=4/X;const uint4* v=x+warp%K*G*32+lane;const u* e=more+warp*((G+R-1)/R)*32+lane;float s=0;uint4 a;u q;

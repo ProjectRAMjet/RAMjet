@@ -1,3 +1,57 @@
+FP8 (E4M3) prototype: rANS-coded exponents against a plain FP8 kernel. RTX 4070 Laptop, core clock locked at 1605 MHz
+(nvidia-smi -lgc 1605,1605). Weights are Qwen3-4B's BF16 rounded to FP8 here, not an official FP8 checkpoint.
+
+READ FIRST: from about 75 C this laptop also lowers its MEMORY clock, 8001 to 7001 or 6001 MHz, whatever the core lock.
+Plain FP8 reads then fall from 240 to 181 GB/s while the decoder keeps its speed. Timings taken before generate.py
+logged the memory clock can mix these states. The race now compares only samples at equal clocks.
+
+== Matrix work of layers 0,7,14,21,28, FP8 with a scale per 128 x 128 block (python fp8.py)
+core 1605 MHz, memory 8001 MHz
+  plain FP8  0.4208 ms per layer (10-90%: 0.4206-0.4212, 135 samples)    +0.0% vs plain FP8 | 8.002 bits per weight
+  rANS FP8   0.4421 ms per layer (10-90%: 0.4418-0.4427, 135 samples)    +5.1% vs plain FP8 | 6.859 bits per weight
+  rANS E4M4  0.4850 ms per layer (10-90%: 0.4846-0.4854, 135 samples)   +15.3% vs plain FP8 | 7.978 bits per weight
+  BF16       0.8248 ms per layer (10-90%: 0.8246-0.8250, 134 samples)   +96.0% vs plain FP8 | 16.000 bits per weight
+  rANS BF16  0.6427 ms per layer (10-90%: 0.6425-0.6435, 133 samples)   +52.8% vs plain FP8 | 10.736 bits per weight
+core 1605 MHz, memory 6001 MHz
+  plain FP8  0.5581 ms per layer (10-90%: 0.5578-0.5585,  10 samples)    +0.0% vs plain FP8 | 8.002 bits per weight
+  rANS FP8   0.5225 ms per layer (10-90%: 0.5221-0.5238,  10 samples)    -6.4% vs plain FP8 | 6.859 bits per weight
+  rANS E4M4  0.5928 ms per layer (10-90%: 0.5923-0.5937,  10 samples)    +6.2% vs plain FP8 | 7.978 bits per weight
+  BF16       1.0976 ms per layer (10-90%: 1.0973-1.0985,  11 samples)   +96.7% vs plain FP8 | 16.000 bits per weight
+  rANS BF16  0.7955 ms per layer (10-90%: 0.7951-0.7960,  11 samples)   +42.5% vs plain FP8 | 10.736 bits per weight
+(The few samples at 7001 MHz spanned clock changes and are left out.)
+
+== Whole Qwen3-4B generating 64 tokens: layers in block-scaled FP8, embedding and head in rANS BF16 (python fp8_model.py)
+rANS   weights 3647 MB, GPU memory 3714 MB
+context  128  graph GPU 21.44 ms per token, 46.6 tok/s | eager 31.17 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 1614, 13, 576, 2038, 374, 304] all d6ad471d840c
+context 4096  graph GPU 32.48 ms per token, 30.8 tok/s | eager 36.63 ms | core 1605-1605, memory 8001-8001 MHz | tokens [47244, 220, 16, 21, 29458, 33, 16895, 444] all e0e44e4d6552
+plain  weights 4156 MB, GPU memory 4157 MB
+context  128  graph GPU 20.63 ms per token, 48.5 tok/s | eager 32.93 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 1614, 13, 576, 2038, 374, 304] all d6ad471d840c
+context 4096  graph GPU 32.19 ms per token, 31.1 tok/s | eager 38.85 ms | core 1605-1605, memory 7001-8001 MHz | tokens [47244, 220, 16, 21, 29458, 33, 16895, 444] all e0e44e4d6552
+"all" is a digest of every generated token.
+
+== FP8 variants, one scale per row, ms per layer: plain 0.4222, rANS 0.4358, 32-bit states 0.5139,
+table in shared memory 0.4386, same with read-ahead and one refill per group 0.4486
+
+== BF16 rANS rechecked at the locked core clock, first 14 layers of Qwen3-4B, fast.py on both
+context   128 native    graph GPU  15.894 ms | SM 1605 memory 7001-8001 MHz | eager wall  17.343 ms  issue  16.912 | rounds beating native 0/6 | graph=eager tokens True, first difference from native n
+context   128 rans      graph GPU  12.357 ms | SM 1605 memory 8001-8001 MHz | eager wall  13.759 ms  issue  13.313 | rounds beating native 6/6 | graph=eager tokens True, first difference from native 4
+context  4096 native    graph GPU  20.266 ms | SM 1605 memory 8001-8001 MHz | eager wall  22.054 ms  issue  21.401 | rounds beating native 0/6 | graph=eager tokens True, first difference from native n
+context  4096 rans      graph GPU  16.650 ms | SM 1605 memory 8001-8001 MHz | eager wall  18.831 ms  issue  18.155 | rounds beating native 6/6 | graph=eager tokens True, first difference from native 4
+
+== BF16 rANS layouts, core locked, matrix work per layer
+separate                           0.7318 ms/layer (0.7313-0.7335) -12.8% vs native  size +0.00%
+stacked                            0.6981 ms/layer (0.6980-0.6985) -16.8% vs native  size -0.02%
+current: stacked, o/2 down/4       0.6410 ms/layer (0.6406-0.9542) -23.6% vs native  size +0.28%
+stacked, o/2 down/2                0.6562 ms/layer (0.6561-0.6564) -21.8% vs native  size +0.13%
+stacked, qkv/2 o/2 down/4          0.6378 ms/layer (0.6376-0.6381) -24.0% vs native  size +0.46%
+stacked, qkv/2 o/4 gu/2 down/4     0.6326 ms/layer (0.6324-0.6328) -24.6% vs native  size +1.19%
+native                             0.8388 ms/layer (0.8386-1.3989) +0.0% vs native  size +49.44%
+
+== Whole Qwen3-4B, 7168 tokens, against exact weights: block-scaled FP8 (python fp8_accuracy.py FILE blocks)
+FP8 with block scales  loss 2.7710 (+0.0111)  KL 0.00820  same top token 95.94%  [63s]
+
+######## Earlier results, core clock not locked and memory clock not logged ########
+
 FP8 (E4M3) prototype: rANS-coded exponents against a plain FP8 kernel. RTX 4070 Laptop, Qwen3-4B layers 0,7,14,21,28,
 weights rounded to FP8 with one scale per row. Matrix work only, one token, cold reads, alternating runs, GPU time.
 Real FP8 checkpoints with a scale per 128-weight block are not supported yet.
