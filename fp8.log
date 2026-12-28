@@ -1,5 +1,5 @@
 FP8 (E4M3) prototype: rANS-coded exponents against a plain FP8 kernel. RTX 4070 Laptop, core clock locked at 1605 MHz
-(nvidia-smi -lgc 1605,1605). Weights are Qwen3-4B's BF16 rounded to FP8 here, not an official FP8 checkpoint.
+(nvidia-smi -lgc 1605,1605). Weights are Qwen3-4B's BF16 rounded to FP8 here, except in the section on the official checkpoint.
 
 READ FIRST: from about 75 C this laptop also lowers its MEMORY clock, 8001 to 7001 or 6001 MHz, whatever the core lock.
 Plain FP8 reads then fall from 240 to 181 GB/s while the decoder keeps its speed. Timings taken before generate.py
@@ -28,6 +28,20 @@ plain  weights 4156 MB, GPU memory 4157 MB
 context  128  graph GPU 20.63 ms per token, 48.5 tok/s | eager 32.93 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 1614, 13, 576, 2038, 374, 304] all d6ad471d840c
 context 4096  graph GPU 32.19 ms per token, 31.1 tok/s | eager 38.85 ms | core 1605-1605, memory 7001-8001 MHz | tokens [47244, 220, 16, 21, 29458, 33, 16895, 444] all e0e44e4d6552
 "all" is a digest of every generated token.
+
+== Official Qwen3-4B-FP8 checkpoint: python fp8_model.py FILE rans|plain 128,2048 FOLDER
+dtypes ['BF16', 'F8_E4M3'] | tensors 651
+norms and embedding equal to the BF16 model: True [] | head equals embedding: True
+rANS round trip of all 144 stacked matrices exact; outputs identical to plain FP8 on layers 0,6,..,30
+bits per weight 6.882 | 3126 MB instead of 3633 MB | NaN codes 0
+bytes equal to my own rounding 96.99% | scales differ at most 0.332% | relative squared error official 7.079e-04, mine 7.000e-04
+rANS   weights 3647 MB, GPU memory 3710 MB
+context  128  graph GPU 21.44 ms per token, 46.6 tok/s | eager 33.69 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
+context 2048  graph GPU 26.77 ms per token, 37.4 tok/s | eager 30.71 ms | core 1605-1605, memory 8001-8001 MHz | tokens [37597, 13, 422, 5442, 16, 16, 374, 28393] all eafe04b4206c
+plain  weights 4156 MB, GPU memory 4172 MB
+context  128  graph GPU 20.63 ms per token, 48.5 tok/s | eager 31.01 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
+context 2048  graph GPU 26.00 ms per token, 38.5 tok/s | eager 30.27 ms | core 1605-1605, memory 8001-8001 MHz | tokens [37597, 13, 422, 5442, 16, 16, 374, 28393] all eafe04b4206c
+Inputs stay BF16 here. Qwen's own runtime also rounds them to FP8, so its text can differ.
 
 == FP8 variants, one scale per row, ms per layer: plain 0.4222, rANS 0.4358, 32-bit states 0.5139,
 table in shared memory 0.4386, same with read-ahead and one refill per group 0.4486
