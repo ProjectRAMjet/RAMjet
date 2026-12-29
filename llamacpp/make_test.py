@@ -4,7 +4,7 @@ LAYERS keeps only the first ones."""
 import sys,re,gguf,numpy as np,torch as t
 src,out,form,content=sys.argv[1:5];N=int(sys.argv[5]) if len(sys.argv)>5 else 10**6;Q=gguf.GGMLQuantizationType;t.manual_seed(1)
 assert form in('f16','f32') and content in('bf16','f16','f32') and (form,content)!=('f16','f32')
-r=gguf.GGUFReader(src);w=gguf.GGUFWriter(out,'qwen3')
+r=gguf.GGUFReader(src);w=gguf.GGUFWriter(out,r.fields['general.architecture'].contents())
 for f in r.fields.values():
     if f.name.startswith('GGUF.') or f.name=='general.architecture':continue
     k=f.types[0];v=f.contents()

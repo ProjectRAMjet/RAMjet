@@ -10,10 +10,11 @@
 #include "ptx.h"
 typedef unsigned int u32;typedef long long i64;
 extern "C" { int _fltused=0x9875; GGML_API void ggml_log_internal(enum ggml_log_level level,const char* format,...);
- __declspec(dllimport) const wchar_t* __stdcall GetCommandLineW();
+ __declspec(dllimport) void __stdcall Sleep(u32 ms);__declspec(dllimport) const wchar_t* __stdcall GetCommandLineW();
  __declspec(dllimport) int __stdcall WideCharToMultiByte(u32 page,u32 flags,const wchar_t* w,int nw,char* c,int nc,const char*,int*); }
 #define SAY(...) ggml_log_internal(GGML_LOG_LEVEL_INFO,__VA_ARGS__)
-#define CU(x) do{CUresult r_=(x);if(r_){const char* m_="";cuGetErrorString(r_,&m_);GGML_ABORT("rans: %s failed: %s",#x,m_);}}while(0)
+#define FULL "rans: GPU memory is full. Put less on the GPU (lower -ngl, or higher --n-cpu-moe for expert models), or leave the split to llama.cpp"
+#define CU(x) do{CUresult r_=(x);if(r_){const char* m_="";cuGetErrorString(r_,&m_);if(r_==CUDA_ERROR_OUT_OF_MEMORY)GGML_ABORT(FULL);GGML_ABORT("rans: %s failed: %s",#x,m_);}}while(0)
 
 // Same layout as ggml-impl.h; only used to hand slices of a graph to the CUDA backend.
 struct ggml_hash_set{size_t size;u32* used;ggml_tensor** keys;};
@@ -21,14 +22,16 @@ struct ggml_cgraph{int size,n_nodes,n_leafs;ggml_tensor **nodes,**grads,**grad_a
 
 static const int GROUP=8;                    // most input vectors per decoding pass
 static const size_t STAGED=64u<<20;          // matrices up to this size are decoded whole for larger batches
+static const size_t STAGED_EXPERTS=640u<<20; // the same for whole stacks of experts
 static ggml_backend_dev_t inner;             // llama.cpp's CUDA0
-static CUdevice gpu;static CUcontext ctx;static CUmodule module_;
-static CUfunction f_hist2,f_encode,f_restore,f_verify,f_upper,f_plane,f_dots[3][GROUP+1]; // [0], [1], [2]: 0, 3 and 16 more mantissa bits than BF16
+static CUdevice gpu;static int generation; // 75 Turing, 80 Ampere, 89 Ada
+static CUcontext ctx;static CUmodule module_;
+static CUfunction f_hist2,f_encode,f_restore,f_verify,f_upper,f_plane,f_dots[3][GROUP+1],f_group,f_needed,f_restore_needed,f_expert[2][3]; // last index or [0], [1], [2]: 0, 3 and 16 more mantissa bits than BF16
 static size_t largest_staged;                // bytes of the largest matrix that may need the scratch copy
 extern ggml_backend_buffer_type buft_;extern ggml_backend_device device_;extern ggml_backend_reg reg_;
 
-struct Weight{int n,rows,cols,L,format,more;CUdeviceptr plain,raw,states,off,stream,lut,low;size_t bytes;char* pending;size_t received;};
-struct Store{CUdeviceptr base;size_t reserved,mapped,used,plain;Weight* weights;int count,kept,holds[3];i64 weights_total;CUmemGenericAllocationHandle* chunks;int n_chunks;};
+struct Weight{int n,rows,cols,experts,L,format,more;CUdeviceptr plain,raw,states,off,stream,lut,low;size_t bytes;char* pending;size_t received;};
+struct Store{CUdeviceptr base;size_t reserved,mapped,used,plain;Weight* weights;int count,kept,holds[3];i64 weights_total;CUmemGenericAllocationHandle* chunks;int n_chunks;bool full;};
 static const size_t CHUNK=16u<<20,PIECE=64u<<20;
 
 static void start(){
@@ -39,20 +42,31 @@ static void start(){
     CU(cuModuleGetFunction(&f_restore,module_,"restore"));CU(cuModuleGetFunction(&f_upper,module_,"upper"));CU(cuModuleGetFunction(&f_plane,module_,"plane"));CU(cuModuleGetFunction(&f_verify,module_,"verify"));
     const char* names[]={"dots1_0","dots1_3","dots1_16"};char name[16];
     for(int m=0;m<3;m++)for(int t=1;t<=GROUP;t++){memcpy(name,names[m],m<2?8:9);name[4]='0'+t;CU(cuModuleGetFunction(f_dots[m]+t,module_,name));}
+    const char* experts[2][3]={{"expert1_0","expert1_3","expert1_16"},{"expert8_0","expert8_3","expert8_16"}};
+    CU(cuModuleGetFunction(&f_group,module_,"group"));CU(cuModuleGetFunction(&f_needed,module_,"needed"));CU(cuModuleGetFunction(&f_restore_needed,module_,"restore_needed"));for(int i=0;i<2;i++)for(int m=0;m<3;m++)CU(cuModuleGetFunction(&f_expert[i][m],module_,experts[i][m]));
+    int major,minor;CU(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,gpu));CU(cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,gpu));generation=major*10+minor;
 }
 static void use(){start();CU(cuCtxSetCurrent(ctx));}
 template<class... A> static void launch(CUfunction f,CUstream s,i64 threads,int block,A... a){
     void* p[]={(void*)&a...};CU(cuLaunchKernel(f,(u32)((threads+block-1)/block),1,1,block,1,1,0,s,p,NULL));
 }
 
-// ---- which weights: BF16, F16 and FP32 matrices whose rows split into 1, 2 or 4 whole warps. Returns words per lane, or 0.
+// ---- which weights: BF16, F16 and FP32 matrices, or stacks of experts, whose rows split into 1, 2 or 4 whole warps.
+// Returns words per lane, or 0.
 static int format_of(const ggml_tensor* t){return t->type==GGML_TYPE_BF16?0:t->type==GGML_TYPE_F16?1:t->type==GGML_TYPE_F32?2:-1;}
 static int lane_words(const ggml_tensor* t){
-    if(format_of(t)<0||t->ne[2]!=1||t->ne[3]!=1||t->view_src||!ggml_is_contiguous(t))return 0;
-    i64 c=t->ne[0];if(c*t->ne[1]>0x7fffffff)return 0;
+    if(format_of(t)<0||t->ne[2]>1024||t->ne[3]!=1||t->view_src||!ggml_is_contiguous(t))return 0;
+    i64 c=t->ne[0];if(ggml_nelements(t)>0x7fffffff)return 0;
     int k=1;while(k<4&&c/k>2560&&c%(256*k)==0)k*=2;
     if(c%(32*k))return 0;
     i64 L=c/(32*k);return L>=8&&L%4==0?(int)L:0;
+}
+static bool product(const ggml_tensor* t){return t->op==GGML_OP_MUL_MAT||t->op==GGML_OP_MUL_MAT_ID;}
+static bool can_multiply(const ggml_tensor* t){ // can our kernels do this product, whatever memory its parts are in?
+    const bool id=t->op==GGML_OP_MUL_MAT_ID;const ggml_tensor *w=t->src[0],*x=t->src[1];
+    if(!product(t)||!lane_words(w)||(!id&&w->ne[2]!=1)||x->type!=GGML_TYPE_F32||t->type!=GGML_TYPE_F32||!ggml_is_contiguous(t))return false;
+    for(int i=id?3:2;i<GGML_MAX_SRC;i++)if(t->src[i])return false; // scales
+    return id?x->nb[0]==4&&x->nb[1]%4==0&&x->nb[2]%4==0&&x->ne[3]==1&&t->src[2]->type==GGML_TYPE_I32&&t->src[2]->nb[0]==4&&t->src[2]->ne[2]==1:ggml_is_contiguous(x);
 }
 
 // ---- frequency tables, as codec.py builds them
@@ -94,8 +108,16 @@ static CUdeviceptr take(Store* s,size_t bytes){
     if(at+bytes>s->reserved)GGML_ABORT("rans: compressed weights larger than the originals");
     while(at+bytes>s->mapped){
         CUmemAllocationProp p;memset(&p,0,sizeof p);p.type=CU_MEM_ALLOCATION_TYPE_PINNED;p.location.type=CU_MEM_LOCATION_TYPE_DEVICE;p.location.id=0;
-        CUmemGenericAllocationHandle c;CU(cuMemCreate(&c,CHUNK,&p,0));CU(cuMemMap(s->base+s->mapped,CHUNK,0,c,0));
-        CUmemAccessDesc d;memset(&d,0,sizeof d);d.location=p.location;d.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;CU(cuMemSetAccess(s->base+s->mapped,CHUNK,&d,1));
+        CUmemAccessDesc d;memset(&d,0,sizeof d);d.location=p.location;d.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        CUmemGenericAllocationHandle c;CUresult r;
+        for(int i=0;;i++){
+            CU(cuMemCreate(&c,CHUNK,&p,0));CU(cuMemMap(s->base+s->mapped,CHUNK,0,c,0));r=cuMemSetAccess(s->base+s->mapped,CHUNK,&d,1);
+            if(!r||i==20)break;
+            // The GPU is full. Windows then moves other data to normal memory, but the chunk it refused stays unusable: get another.
+            if(!i&&!s->full){s->full=true;ggml_log_internal(GGML_LOG_LEVEL_WARN,"rans: GPU memory is full, so Windows may move part of the model to normal memory, which is slow. Consider putting less on the GPU.\n");}
+            CU(cuMemUnmap(s->base+s->mapped,CHUNK));CU(cuMemRelease(c));Sleep(50);
+        }
+        if(r)GGML_ABORT(FULL);
         s->chunks[s->n_chunks++]=c;s->mapped+=CHUNK;
     }
     s->used=at+bytes;return s->base+at;
@@ -136,7 +158,7 @@ static void compress(Store* s,Weight* w,const void* data){
         int bad=0;CU(cuMemsetD32(tmp,0,1));
         pieces([&](int at,int m){launch(f_verify,q,(i64)m*32,128,w->raw,w->states,w->off,w->stream,w->lut,w->low,w->more,piece,w->format,n,L,at,m,tmp);CU(cuCtxSynchronize());});
         CU(cuMemcpyDtoH(&bad,tmp,4));if(bad)GGML_ABORT("rans: %d weights did not survive compression",bad);
-        s->holds[w->more==16?2:w->more?1:0]++;if((size_t)n*2<=STAGED&&size>largest_staged)largest_staged=size;
+        s->holds[w->more==16?2:w->more?1:0]++;if((size_t)n*2<=(w->experts==1?STAGED:STAGED_EXPERTS)&&size>largest_staged)largest_staged=size;
     }
     free(off);CU(cuMemFree(in));CU(cuMemFree(tmp));CU(cuMemFree(piece));s->plain+=size;s->weights_total+=n;
 }
@@ -209,12 +231,15 @@ static int find_and_peek(ggml_tensor** t,int n){
 static const char* buft_name(ggml_backend_buffer_type_t){return "RANS0";}
 static size_t buft_align(ggml_backend_buffer_type_t){return 256;}
 static size_t buft_size(ggml_backend_buffer_type_t,const ggml_tensor* t){return ggml_nbytes(t);}
-static size_t buft_size_n(ggml_backend_buffer_type_t,ggml_tensor** t,int n){ // 11 bits per weight and what is needed beyond BF16
-    size_t weights[3]={0,0,0};for(int i=0;i<n;i++)weights[format_of(t[i])]+=ggml_nelements(t[i]);
+static bool staged_size(const ggml_tensor* t){return (size_t)ggml_nelements(t)*2<=(t->ne[2]==1?STAGED:STAGED_EXPERTS);}
+// 11 bits per weight and what is needed beyond BF16, and the scratch copy, which this backend allocates later.
+static size_t buft_size_n(ggml_backend_buffer_type_t,ggml_tensor** t,int n){
+    size_t weights[3]={0,0,0},scratch=0;
+    for(int i=0;i<n;i++){weights[format_of(t[i])]+=ggml_nelements(t[i]);if(staged_size(t[i])&&ggml_nbytes(t[i])>scratch)scratch=ggml_nbytes(t[i]);}
     static char name[GGML_MAX_NAME];static int more; // asked many times for the same model
     if(weights[1]+weights[2]&&strcmp(name,t[0]->name)){more=find_and_peek(t,n);memcpy(name,t[0]->name,sizeof name);}
     size_t f16=more<0||more>300?300:more,f32=more<0?1600:more; // without a file to look into, expect the worst
-    return (weights[0]*1100+weights[1]*(1100+f16)+weights[2]*(1100+f32))/800+CHUNK;
+    return (weights[0]*1100+weights[1]*(1100+f16)+weights[2]*(1100+f32))/800+CHUNK+scratch;
 }
 static ggml_backend_buffer_t buft_alloc(ggml_backend_buffer_type_t,size_t){return NULL;} // only whole lists of weights
 static ggml_backend_buffer_t buft_alloc_n(ggml_backend_buffer_type_t bt,ggml_tensor** t,int n){
@@ -227,7 +252,7 @@ static ggml_backend_buffer_t buft_alloc_n(ggml_backend_buffer_type_t bt,ggml_ten
     // Tensor addresses are only labels inside the reserved range; the compressed parts live elsewhere in it.
     size_t at=0;
     for(int i=0;i<n;i++){
-        Weight* w=s->weights+i;w->cols=(int)t[i]->ne[0];w->rows=(int)t[i]->ne[1];w->n=w->cols*w->rows;w->L=lane_words(t[i]);w->format=format_of(t[i]);
+        Weight* w=s->weights+i;w->cols=(int)t[i]->ne[0];w->rows=(int)t[i]->ne[1];w->experts=(int)t[i]->ne[2];w->n=w->cols*w->rows*w->experts;w->L=lane_words(t[i]);w->format=format_of(t[i]);
         if(ggml_backend_tensor_alloc(b,t[i],(char*)s->base+at)!=GGML_STATUS_SUCCESS){ggml_backend_buffer_free(b);return NULL;}
         t[i]->extra=w;at+=(ggml_nbytes(t[i])+255)&~(size_t)255;
     }
@@ -241,10 +266,26 @@ ggml_backend_buffer_type buft_={{buft_name,buft_alloc,buft_alloc_n,buft_align,NU
 // and the hand-overs between them cost nothing when it is replayed.
 struct Recording{uint64_t key,used;CUgraphExec exec;};
 static const int RECORDINGS=8;
-struct Runner{ggml_backend_t in;CUstream q;ggml_backend_event_t ev,outside,inside;ggml_backend_buffer_t scratch;bool ours;
+struct Work{CUdeviceptr at;size_t bytes;Work* older;};    // room for grouping expert ids; recordings keep using older ones
+struct Runner{ggml_backend_t in;Work* work;const ggml_tensor *grouped,*marked;CUstream q;ggml_backend_event_t ev,outside,inside;ggml_backend_buffer_t scratch;bool ours;
  uint64_t uid,uid_key,last,clock;Recording kept[RECORDINGS];};
 static Runner* runner(ggml_backend_t b){return (Runner*)b->context;}
-static bool ours(const ggml_tensor* t){return t->op==GGML_OP_MUL_MAT&&t->src[0]->buffer&&t->src[0]->buffer->buft==&buft_;}
+static bool ours(const ggml_tensor* t){return product(t)&&t->src[0]->buffer&&t->src[0]->buffer->buft==&buft_;}
+// The CUDA backend stops to read the expert ids for some products, which cannot be part of a recording. These are the
+// cases where it does not (b13043: ggml_cuda_mul_mat_id_needs_sync, ggml_cuda_should_use_mmf, ggml_cuda_should_use_mmq).
+static bool staged_experts(const Weight* w,const ggml_tensor* t);
+static bool pauses(const ggml_tensor* t){
+    if(t->op!=GGML_OP_MUL_MAT_ID||(ours(t)&&!weight(t->src[0])->plain&&!staged_experts(weight(t->src[0]),t)))return false;
+    const ggml_tensor *w=t->src[0],*x=t->src[1];if(x->type!=GGML_TYPE_F32)return true;
+    switch(w->type){
+        case GGML_TYPE_F32:case GGML_TYPE_BF16:if(generation<80)return true; // fall through
+        case GGML_TYPE_F16:return w->ne[0]%(w->type==GGML_TYPE_F32?32:64)||w->ne[1]%32||x->ne[2]>(w->ne[1]>1024?128:512);
+        case GGML_TYPE_Q4_0:case GGML_TYPE_Q4_1:case GGML_TYPE_Q5_0:case GGML_TYPE_Q5_1:case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:case GGML_TYPE_Q3_K:case GGML_TYPE_Q4_K:case GGML_TYPE_Q5_K:case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S:case GGML_TYPE_IQ2_XXS:case GGML_TYPE_IQ2_XS:case GGML_TYPE_IQ2_S:case GGML_TYPE_IQ3_XXS:case GGML_TYPE_IQ3_S:case GGML_TYPE_IQ4_XS:case GGML_TYPE_IQ4_NL:return false;
+        default:return true;
+    }
+}
 static void to_ours(Runner* r){ // our stream continues after everything queued on the CUDA backend's stream
     if(r->ours)return;
     ggml_backend_event_record(r->ev,r->in);CU(cuStreamWaitEvent(r->q,(CUevent)r->ev->context,0));r->ours=true;
@@ -254,8 +295,9 @@ static void to_inner(Runner* r){
     CU(cuEventRecord((CUevent)r->ev->context,r->q));ggml_backend_event_wait(r->in,r->ev);r->ours=false;
 }
 // The CUDA backend starts a recording of its own when it sees the same nodes twice, which would fail inside ours.
-// Changing an unused byte of the first node makes every slice look new to it.
-static void unseen(ggml_tensor* t){t->padding[0]++;}
+// A number that never repeats, in unused bytes of the first node, makes every slice look new to it. Counting up in
+// place is not enough: llama.cpp may build the same graph again at the same address, with those bytes back at 0.
+static void unseen(ggml_tensor* t){static uint64_t turn;turn++;static_assert(sizeof t->padding>=sizeof turn,"no room");memcpy(t->padding,&turn,sizeof turn);}
 static ggml_status run(Runner* r,ggml_cgraph* g,int from,int to){
     ggml_cgraph v=*g;v.size=0;v.n_leafs=0;v.nodes=g->nodes+from;v.n_nodes=to-from;v.grads=NULL;v.grad_accs=NULL;v.leafs=NULL;v.uid=0;unseen(v.nodes[0]);
     return r->in->iface.graph_compute(r->in,&v);
@@ -263,11 +305,48 @@ static ggml_status run(Runner* r,ggml_cgraph* g,int from,int to){
 // The CUDA backend's own product, with the weights at another address.
 static ggml_status multiply_plain(Runner* r,ggml_cgraph* g,const ggml_tensor* t,CUdeviceptr weights){
     to_inner(r);
-    static char turn;ggml_tensor m=*t->src[0],p=*t,*node=&p;m.buffer=r->scratch;m.data=(void*)weights;m.extra=NULL;p.src[0]=&m;p.padding[0]=++turn;
+    ggml_tensor m=*t->src[0],p=*t,*node=&p;m.buffer=r->scratch;m.data=(void*)weights;m.extra=NULL;p.src[0]=&m;unseen(&p);
     ggml_cgraph v=*g;v.size=0;v.n_leafs=0;v.nodes=&node;v.n_nodes=1;v.grads=NULL;v.grad_accs=NULL;v.leafs=NULL;v.uid=0;
     return r->in->iface.graph_compute(r->in,&v);
 }
+static void room(Runner* r,size_t bytes){
+    if(r->work&&r->work->bytes>=bytes)return;
+    Work* k=(Work*)malloc(sizeof(Work));k->bytes=bytes*2;k->older=r->work;CU(cuMemAlloc(&k->at,k->bytes));r->work=k;r->grouped=r->marked=NULL;
+}
+// Decode the needed experts once for the whole batch, or again for every group of 8 vectors? The first wins from about 8
+// vectors per expert (measured with 40 experts of 0.8 million weights and with 128 of 1.6 million).
+static bool staged_experts(const Weight* w,const ggml_tensor* t){return (size_t)w->n*2<=STAGED_EXPERTS&&ggml_nelements(t->src[2])>=(i64)GROUP*w->experts&&t->src[2]->ne[1]>1;}
+static ggml_status multiply_experts(Runner* r,ggml_cgraph* g,ggml_tensor* t){
+    const Weight* w=weight(t->src[0]);const ggml_tensor *x=t->src[1],*ids=t->src[2];
+    if(w->plain)return multiply_plain(r,g,t,w->plain);
+    to_ours(r);
+    const int slots=(int)ids->ne[0],tokens=(int)ids->ne[1],stride=(int)(ids->nb[1]/4),places=slots*tokens,m=w->more==16?2:w->more?1:0;
+    const i64 per=(i64)w->rows*(w->cols/(32*w->L))*32;const size_t token=x->nb[2]/4,slot=x->nb[1]/4;const int across=(int)x->ne[1];
+    CUdeviceptr work=(CUdeviceptr)ids->data;int items=places;
+    if(staged_experts(w,t)){
+        CUdeviceptr out=(CUdeviceptr)ggml_backend_buffer_get_base(r->scratch);room(r,(size_t)w->experts*4);
+        if(r->marked!=ids){launch(f_needed,r->q,1024,256,(CUdeviceptr)ids->data,stride,slots,tokens,w->experts,r->work->at);r->marked=ids;r->grouped=NULL;}
+        launch(f_restore_needed,r->q,w->n/w->L,128,w->raw,w->states,w->off,w->stream,w->lut,w->low,w->more,w->format,out,w->n,w->L,(int)(per/32),r->work->at);
+        return multiply_plain(r,g,t,out);
+    }
+    const bool grouped=places>w->experts; // with fewer, vectors rarely share an expert and decoding one by one is faster
+    if(grouped){
+        const int kinds=w->experts+1<places?w->experts+1:places;items=(places+(GROUP-1)*kinds)/GROUP;if(items>places)items=places; // the most that can be needed
+        room(r,((size_t)items*(GROUP+2)+places)*4);
+        work=r->work->at;
+        // The matrices of one layer share their ids, so they are grouped once.
+        if(r->grouped!=ids){launch(f_group,r->q,1024,1024,(CUdeviceptr)ids->data,stride,slots,tokens,w->experts,items,work,work+(size_t)items*(GROUP+2)*4);r->grouped=ids;r->marked=NULL;}
+    }
+    const int most=(int)((1<<30)/per);
+    for(int at=0;at<items;at+=most){
+        const int now=items-at<most?items-at:most;
+        if(!grouped&&at)GGML_ABORT("rans: too many experts at once");
+        launch(f_expert[grouped][m],r->q,now*per,128,w->raw,w->states,w->off,w->stream,w->lut,w->low,w->n,w->L,w->cols,w->rows,work+(size_t)at*(GROUP+2)*4,now,stride,(CUdeviceptr)x->data,token,slot,across,slots,(CUdeviceptr)t->data);
+    }
+    return GGML_STATUS_SUCCESS;
+}
 static ggml_status multiply(Runner* r,ggml_cgraph* g,ggml_tensor* t){
+    if(t->op==GGML_OP_MUL_MAT_ID)return multiply_experts(r,g,t);
     const Weight* w=weight(t->src[0]);const ggml_tensor* x=t->src[1];i64 N=x->ne[1]*x->ne[2]*x->ne[3];
     if(w->plain)return multiply_plain(r,g,t,w->plain);
     to_ours(r);
@@ -283,7 +362,7 @@ static ggml_status multiply(Runner* r,ggml_cgraph* g,ggml_tensor* t){
     return GGML_STATUS_SUCCESS;
 }
 static ggml_status walk(Runner* r,ggml_cgraph* g){
-    int from=0;
+    int from=0;r->grouped=r->marked=NULL;
     for(int i=0;i<=g->n_nodes;i++){
         if(i<g->n_nodes&&!ours(g->nodes[i]))continue;
         if(i>from){to_inner(r);ggml_status s=run(r,g,from,i);if(s!=GGML_STATUS_SUCCESS)return s;}
@@ -305,9 +384,9 @@ static uint64_t fingerprint(const ggml_cgraph* g){
 }
 static ggml_status b_compute(ggml_backend_t b,ggml_cgraph* g){
     Runner* r=runner(b);use();static const bool replay=!getenv("RANS_NO_GRAPHS");
-    bool any=false;for(int i=0;i<g->n_nodes&&!any;i++)any=ours(g->nodes[i]);
+    bool any=false,pause=false;for(int i=0;i<g->n_nodes;i++){any|=ours(g->nodes[i]);pause|=pauses(g->nodes[i]);}
     if(!any){ggml_backend_t in=r->in;return in->iface.graph_compute(in,g);} // nothing of ours: exactly as without us
-    if(!replay){r->ev=r->outside;ggml_status s=walk(r,g);to_inner(r);return s;}
+    if(!replay||pause){r->ev=r->outside;ggml_status s=walk(r,g);to_inner(r);return s;}
     uint64_t key=g->uid&&g->uid==r->uid?r->uid_key:fingerprint(g);r->uid=g->uid;r->uid_key=key;r->clock++;
     Recording* k=NULL;for(Recording& x:r->kept)if(x.key==key)k=&x;
     if(!k&&r->last!=key){r->last=key;r->ev=r->outside;ggml_status s=walk(r,g);to_inner(r);return s;} // record on second sight
@@ -330,7 +409,7 @@ static void b_optimize(ggml_backend_t b,ggml_cgraph* g,ggml_backend_graph_optimi
         int at=i+1;
         for(int j=at;j<g->n_nodes&&j<i+32;j++){
             ggml_tensor* t=g->nodes[j];if(!ours(t))continue;
-            bool free_=true;for(int k=at;k<j&&free_;k++){const ggml_tensor* m=g->nodes[k];free_=m!=t->src[1]&&m!=root(t->src[1])&&root(m)!=root(t->src[1]);}
+            bool free_=true;for(int k=at;k<j&&free_;k++)for(int n=1;n<3;n++){const ggml_tensor *m=g->nodes[k],*x=t->src[n];if(x)free_&=m!=x&&m!=root(x)&&root(m)!=root(x);}
             if(!free_)continue;
             for(int k=j;k>at;k--)g->nodes[k]=g->nodes[k-1];
             g->nodes[at++]=t;
@@ -343,6 +422,7 @@ static const char* b_name(ggml_backend_t){return "RANS0";}
 static void b_free(ggml_backend_t b){
     Runner* r=runner(b);use();ggml_backend_synchronize(r->in);
     ggml_backend_buffer_free(r->scratch);
+    while(r->work){Work* k=r->work;r->work=k->older;CU(cuMemFree(k->at));free(k);}
     for(Recording& x:r->kept)if(x.key)CU(cuGraphExecDestroy(x.exec));
     ggml_backend_event_free(r->outside);ggml_backend_event_free(r->inside);CU(cuStreamDestroy(r->q));ggml_backend_free(r->in);free(r);free(b);
 }
@@ -385,12 +465,11 @@ static ggml_backend_buffer_type_t d_host(ggml_backend_dev_t){return ggml_backend
 static bool d_op(ggml_backend_dev_t,const ggml_tensor* t){
     for(int i=0;i<GGML_MAX_SRC;i++){
         const ggml_tensor* s=t->src[i];if(!s||!s->buffer||s->buffer->buft!=&buft_)continue;
-        const ggml_tensor* x=t->src[1];
-        return t->op==GGML_OP_MUL_MAT&&i==0&&lane_words(s)&&x->type==GGML_TYPE_F32&&t->type==GGML_TYPE_F32&&ggml_is_contiguous(x)&&ggml_is_contiguous(t);
+        return i==0&&can_multiply(t);
     }
     // While choosing where a weight goes, llama.cpp tries each buffer type with an empty buffer, the default one
     // first. Declining it there for matrices we can compress makes it pick ours.
-    if(t->op==GGML_OP_MUL_MAT&&t->src[0]->buffer&&t->src[0]->buffer->size==0&&!t->src[0]->data&&lane_words(t->src[0])&&!getenv("RANS_OFF"))return false;
+    if(product(t)&&t->src[0]->buffer&&t->src[0]->buffer->size==0&&!t->src[0]->data&&can_multiply(t)&&!getenv("RANS_OFF"))return false;
     return ggml_backend_dev_supports_op(inner,t);
 }
 static bool d_supports(ggml_backend_dev_t,ggml_backend_buffer_type_t b){return b==&buft_||ggml_backend_dev_supports_buft(inner,b);}

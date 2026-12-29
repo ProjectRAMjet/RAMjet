@@ -12,7 +12,7 @@ export MSYS_NO_PATHCONV=1
 def(){ name=$1; shift; printf '%s\n' "LIBRARY $name.dll" EXPORTS "$@" > build/$name.def; "$B/lib.exe" -nologo -machine:x64 -def:build/$name.def -out:build/$name.lib > /dev/null; }
 def ucrtbase malloc free getenv atoi log log1p rint strcmp fread fclose _fseeki64
 def vcruntime140 memcpy memset
-def kernel32 InitOnceExecuteOnce GetProcAddress LoadLibraryExA GetCommandLineW WideCharToMultiByte
+def kernel32 InitOnceExecuteOnce GetProcAddress LoadLibraryExA GetCommandLineW Sleep WideCharToMultiByte
 for d in ggml ggml-base; do def $d $("$B/dumpbin.exe" -nologo -exports "$BIN/$d.dll" | awk '$1 ~ /^[0-9]+$/ && $4!="" {print $4}'); done
 "$B/cl.exe" -nologo -c -O2 -W3 -std:c++17 -EHs-c- -GR- -GS- -Gs1000000 -Zc:threadSafeInit- -Zl -DGGML_SHARED -DGGML_BACKEND_SHARED -Ishim "-I$SRC" -Ibuild "-I$V/include" "-I$C/include" -Fobuild/rans.obj rans.cpp
 "$B/link.exe" -nologo -dll -noentry -nodefaultlib -out:build/rans.dll build/rans.obj build/ggml.lib build/ggml-base.lib build/ucrtbase.lib build/vcruntime140.lib build/kernel32.lib "$C/lib/x64/cuda.lib"

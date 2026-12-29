@@ -23,6 +23,18 @@ bits each matrix really uses and stores only those:
 `contents.py` shows what a file holds, also for files on Hugging Face without downloading them. `formats.log` has what
 was found in popular files, and measurements.
 
+## Mixture-of-experts models
+
+Expert matrices are kept compressed too. Writing text decodes only the experts each token uses, and was 20 to 25% faster
+for realistic shapes where the whole model fits either way. Long prompts were 7% faster to 70% slower at the default
+batch size, depending on the model. When some experts stay on the CPU, those set the pace: more layers fit on the GPU,
+but the gain is small.
+
+Rounding in a different order can tip the choice of an expert, so a text may differ from normal llama.cpp's now and then. The
+difference is smaller than between llama.cpp's own two attention methods. `experts.log` has the measurements.
+
+## Good to know
+
 Every matrix is compressed while loading, then decoded and compared with the original before it is used. One that would
 shrink by less than 3% is kept as it is (`RANS_MIN_SAVING=<percent>` changes that).
 
@@ -33,11 +45,13 @@ Long prompts are read faster with `-ub 2048`, since each batch decodes the model
 
 - `rans.cpp`: the plugin. `rans.cu`: its kernels, appended to `../codec.cu`.
 - `build.sh`: build it. `compare.py`: compare text, speed and memory with normal llama.cpp.
-- `make_gguf.py`: BF16 `.gguf` from a Qwen3 folder. `make_test.py`: files whose label and content differ, from that.
+- `test_experts.py`: check the expert kernels against PyTorch.
+- `make_gguf.py`: BF16 `.gguf` from a Qwen3 folder. From that, `make_test.py` makes files whose label and content differ,
+  and `make_moe.py` mixture-of-experts files.
 
 A DLL built for one version of llama.cpp's backend interface is refused by others. Built and tested with b13043 on
-Windows, with Qwen3.
+Windows, with Qwen3, Granite 3.1 and LFM2.5.
 
-Not done yet: the expert matrices of mixture-of-experts models (llama.cpp multiplies them with another operation, so
-they stay uncompressed), FP8 and 4-bit data inside BF16 files, FP8 files, more than one GPU, LoRA adapters, matrices
-whose rows do not split evenly.
+Not done yet: FP8 and 4-bit data inside BF16 files, FP8 files, more than one GPU, LoRA adapters, matrices whose rows do not
+split evenly (all experts of gpt-oss, some of Gemma 4), expert stacks of more than 2^31 weights (DeepSeek-V3). These stay
+uncompressed, and models that need more than one GPU or LoRA should be run without the plugin.

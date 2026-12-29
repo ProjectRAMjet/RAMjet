@@ -97,3 +97,77 @@ extern "C" __global__ void verify(DATA,const u* low,int K,const void* w,int form
  whole(raw,states,off,stream,lut,low,K,n,L,first+warp,lane,[&](int i,u f){wrong+=read(w,at+i*32,format)!=f;});
  if(wrong)atomicAdd(bad,wrong);
 }
+// Mixture of experts: the matrix is a stack of experts, one after another, and ids says which expert each vector goes
+// through: tokens x slots, known only on the GPU. A place is token*slots+slot; id -1 means a result of zeros.
+// Vectors for the same expert share one decode, 8 at a time. group turns the ids into items of work:
+// expert, number of vectors, their places. Runs as one block of 1024 threads; items not needed get 0 vectors.
+#define ITEM 10
+extern "C" __global__ void group(const int* ids,int stride,int slots,int tokens,int experts,int items,int* work,int* turn){
+ __shared__ int count[1025],start[1025]; // the last one collects ids of -1
+ int me=threadIdx.x,places=slots*tokens;
+ count[me]=0;if(!me)count[1024]=0;
+ for(int i=me;i<items;i+=1024)work[i*ITEM+1]=0;
+ __syncthreads();
+ for(int p=me;p<places;p+=1024){int e=ids[p/slots*stride+p%slots];turn[p]=atomicAdd(count+(e<0?1024:e),1);}
+ __syncthreads();
+ for(int e=me;e<1025;e+=1024){
+    int at=0;for(int i=0;i<(e<experts?e:e==1024?experts:0);i++)at+=(count[i]+7)/8;
+    start[e]=at;
+    for(int c=count[e];c>0;c-=8,at++){work[at*ITEM]=e<1024?e:-1;work[at*ITEM+1]=c<8?c:8;}
+ }
+ __syncthreads();
+ for(int p=me;p<places;p+=1024){int e=ids[p/slots*stride+p%slots];work[(start[e<0?1024:e]+turn[p]/8)*ITEM+2+turn[p]%8]=p;}
+}
+struct Vectors{const float* x;size_t token,slot;int across,slots; // x holds one vector per token, or one per slot of each
+ __device__ __forceinline__ const float* at(int p) const{return x+p/slots*token+p%slots%across*slot;}};
+// One row's share of one warp with T vectors; the sums go to part.
+template<int T,int K> __device__ __forceinline__ void rowdots(DATA,const u* low,int n,int L,int warp,int lane,int col,const Vectors& in,const int* places,float* part){
+ float sum[T];const float* v[T];Low<K> rest(low,n,L,warp,lane);
+ #pragma unroll
+ for(int t=0;t<T;t++){sum[t]=0;v[t]=in.at(places[t])+col+lane;}
+ readlane(raw,states,off,stream,lut,n,L,warp,lane,[&](int i,u f){
+    f|=rest.next(i);
+    #pragma unroll
+    for(int t=0;t<T;t++)sum[t]=fmaf(__uint_as_float(f),v[t][32*i],sum[t]);
+ });
+ #pragma unroll
+ for(int t=0;t<T;t++){
+    for(int d=16;d;d>>=1)sum[t]+=__shfl_down_sync(0xffffffff,sum[t],d);
+    if(!lane)part[t]=sum[t];
+ }
+}
+#define EXPERTS const u* low,int n,int L,int cols,int rows,const int* work,int items,int stride,const float* x,size_t token,size_t slot,int across,int slots,float* results
+template<int K,bool GROUPED> __device__ __forceinline__ void expertdots(DATA,EXPERTS){
+ __shared__ float part[4][8];
+ LANE,R=cols/(32*L),per=rows*R,item=warp/per,mine=threadIdx.x/32;if(item>=items)return;
+ warp%=per;const int row=warp/R,col=warp%R*L*32;int one=item;
+ const int* places=GROUPED?work+item*ITEM+2:&one;
+ int e=GROUPED?work[item*ITEM]:work[item/slots*stride+item%slots],T=GROUPED?work[item*ITEM+1]:1;if(!T)return;
+ Vectors in={x,token,slot,across,slots};float* mypart=part[mine];
+ #define GO(N) rowdots<N,K>(raw,states,off,stream,lut,low,n,L,e*per+warp,lane,col,in,places,mypart)
+ if(e<0){if(!lane)for(int t=0;t<T;t++)mypart[t]=0;}
+ else if(!GROUPED)GO(1);
+ else switch(T){case 1:GO(1);break;case 2:GO(2);break;case 3:GO(3);break;case 4:GO(4);break;case 5:GO(5);break;case 6:GO(6);break;case 7:GO(7);break;default:GO(8);}
+ #undef GO
+ if(R>1)__syncthreads();
+ if(!lane&&mine%R==0)for(int t=0;t<T;t++){
+    float s=mypart[t];for(int j=1;j<R;j++)s+=part[mine+j][t];
+    results[(size_t)places[t]*rows+row]=s;
+ }
+}
+// For larger batches: which experts are needed at all, and those decoded whole, for the CUDA backend's own product.
+extern "C" __global__ void needed(const int* ids,int stride,int slots,int tokens,int experts,int* flags){
+ int me=blockIdx.x*blockDim.x+threadIdx.x;if(me<experts)flags[me]=0;
+ __syncthreads();
+ for(int p=me;p<slots*tokens;p+=gridDim.x*blockDim.x){int e=ids[p/slots*stride+p%slots];if(e>=0)flags[e]=1;}
+}
+extern "C" __global__ void restore_needed(DATA,const u* low,int K,int format,void* out,int n,int L,int per,const int* flags){
+ LANE;if(warp>=n/(32*L)||!flags[warp/per])return;
+ size_t at=(size_t)warp*L*32+lane;
+ whole(raw,states,off,stream,lut,low,K,n,L,warp,lane,[&](int i,u f){if(format==2)((u*)out)[at+i*32]=f;else ((h*)out)[at+i*32]=format?tof16(f):f>>16;});
+}
+// expert1: work is ids itself, every place decodes its own expert. expert8: work comes from group.
+#define EXPERTDOTS(K) \
+extern "C" __global__ void expert1_##K(DATA,EXPERTS){expertdots<K,false>(raw,states,off,stream,lut,low,n,L,cols,rows,work,items,stride,x,token,slot,across,slots,results);} \
+extern "C" __global__ void expert8_##K(DATA,EXPERTS){expertdots<K,true>(raw,states,off,stream,lut,low,n,L,cols,rows,work,items,stride,x,token,slot,across,slots,results);}
+EXPERTDOTS(0) EXPERTDOTS(3) EXPERTDOTS(16)

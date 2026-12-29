@@ -1,0 +1,57 @@
+Mixture-of-experts models with the plugin, measured 2026-12-28 on an RTX 4070 Laptop (8 GB), llama.cpp b13043.
+
+== How a batch is multiplied. "Selections" = tokens x experts per token.
+up to 1 selection per expert     every selection decodes its own expert
+up to 8                          selections of the same expert share a decode, 8 at a time
+more                             the needed experts are decoded once into scratch memory, then llama.cpp's own product
+ms for one matrix stack of Qwen3-30B-A3B's shape (128 experts, 8 per token), first way / second way:
+  16 selections 0.14 / 0.22    64: 0.59 / 0.74    128: 1.17 / 1.21    256: 2.31 / 1.65
+ms for a whole batch of 64 tokens, second way / third way: Granite 99 / 70, Qwen3-30B-A3B shape 25 / 33
+
+== Real models                                          normal              plugin
+Granite 3.1 3B A800M, F16 file holding BF16 data (6.6 GB), fits either way: 10.97 bits per weight
+  one user, tokens/s                                    84                  105
+  2 / 4 / 8 users, tokens/s in total                    111 / 151 / 193     131 / 155 / 212
+  GPU memory                                            6145 MB             4841 MB
+  2048 tokens read, -ub 512 / -ub 2048                  763 / 524 ms        707 / 479 ms
+LFM2.5 8B A1B, BF16 (16.9 GB), does not fit either way
+  automatic split, tokens/s written / read              27.9 / 435          29.0 / 540
+  best split by hand                                    30.1 / 495          31.2 / 589
+  layers with their experts on the GPU, by hand         9 of 24             13 of 24
+  The experts left on the CPU set the pace, so the gain is small.
+
+== Made from Qwen3 weights
+Qwen3-30B-A3B's shapes, 4 layers, fits either way
+  tokens/s written                                      202                 249
+  GPU memory                                            5651 MB             4355 MB
+  2048 tokens read, -ub 512 / -ub 2048                  133 / 108 ms        225 / 135 ms
+Qwen3-0.6B with 6 shuffled copies of each MLP as experts, 2 per token
+  tokens/s written, 1 / 2 / 4 users                     106 / 155 / 233     107-117 / 143 / 202
+  long prompt, tokens/s read                            5800-5900           3400-3700
+  same with F16 precision, one user                     104                 95
+  same with FP32 precision, 14 layers, one user         106                 112
+
+== Is it still the same model?
+Every matrix is compared bit for bit after compression. test_experts.py checks the kernels against PyTorch: 105 cases.
+The texts of the test models were identical. On the two real models 1 text in 4 differed: rounding in a different order can
+tip the choice of an expert. Difference in log probability of likely next tokens, same input, against normal llama.cpp:
+                          plugin          llama.cpp with its other attention method (-fa off)
+Granite, 60 prompts       mean 0.0045     mean 0.036
+  same likeliest token    60 of 60        58 of 60
+LFM2.5, 40 prompts        mean 0.10       mean 0.27
+  same likeliest token    37 of 40        33 of 40
+
+== Which models fit (shapes read from their files)
+All stacks: Qwen3-30B-A3B, Qwen3.5-35B-A3B, LFM2-8B-A1B, OLMoE, Granite 4 tiny and small, GLM-4.5-Air, GLM-4.7-Flash,
+  ERNIE-4.5-21B-A3B, MiniMax-M2
+Some: Gemma 4 26B-A4B (its rows of 704 do not split evenly)
+None: gpt-oss-20b (rows of 2880 do not split evenly), DeepSeek-V3.1 (more than 2^31 weights in one stack)
+
+== Three crashes fixed on the way
+- llama.cpp's backend pauses the GPU for some expert products, which must not happen inside a recording. The version before
+  this one crashed when a prompt batch of an expert model repeated, for example the same 500-token prompt sent twice.
+- A graph that llama.cpp builds again at the same address could look unchanged to its backend, which then started a recording
+  inside ours. Pieces of a graph now carry a number that never repeats.
+- With the GPU full, Windows sometimes refuses a piece of memory while weights are loading, and that piece stays unusable.
+  The plugin stopped, in 14 of 22 loads of LFM2.5 with too much on the GPU. It now asks for a new piece and warns that
+  running this full is slow: 11 of 11 such loads started.
