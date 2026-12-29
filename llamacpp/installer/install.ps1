@@ -61,6 +61,7 @@ function Invoke-Test($dir, $device) {
             $prompt = (0..($n - 1) | ForEach-Object { 3 + ($_ * $_ * 7 + $n) % 250 }) -join ','
             $web.Headers['Content-Type'] = 'application/json'
             $answer = $web.UploadString("$url/completion", "{`"prompt`":[$prompt],`"n_predict`":32,`"temperature`":0,`"cache_prompt`":false,`"ignore_eos`":true,`"return_tokens`":true}") | ConvertFrom-Json
+            if (@($answer.tokens).Count -ne 32) { throw "llama-server returned $(@($answer.tokens | Where-Object { $null -ne $_ }).Count) tokens instead of 32" }
             $tokens += $answer.tokens -join ' '
         }
         $failure = $null
@@ -78,9 +79,12 @@ function Invoke-Test($dir, $device) {
     [pscustomobject]@{ Tokens = $tokens -join '|'; Said = $said; Failure = $failure }
 }
 
+# Without llama-server.exe the plugin can only be loaded, not tested with a model.
+function Test-Server($dir) { Test-Path -LiteralPath (Join-Path $dir 'llama-server.exe') }
+
 # Returns why the plugin does not work here, or nothing if it does.
 function Test-Plugin($dir) {
-    if (-not (Test-Path -LiteralPath (Join-Path $dir 'llama-server.exe'))) {
+    if (-not (Test-Server $dir)) {
         $exe = $programs | Where-Object { Test-Path -LiteralPath (Join-Path $dir $_) } | Select-Object -First 1
         $ErrorActionPreference = 'Continue'; $list = & (Join-Path $dir $exe) --list-devices 2>&1 | Out-String
         if ($list -notmatch 'RAMjet:') { return "llama.cpp did not load it. It said:`n$list" }
@@ -94,23 +98,28 @@ function Test-Plugin($dir) {
     if ($with.Tokens -ne $without.Tokens) { return 'the test model answered differently with and without the plugin' }
 }
 
+# Takes the new plugin out and puts the version from before back, if there was one. Returns what it did.
+function Undo-Install($target, $old) {
+    try {
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+        if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old $target; return 'The version that was there before is back in place.' }
+        return 'RAMjet was taken out again.'
+    } catch { return "It could not be taken out again. Close llama.cpp and delete $target`n      ($($_.Exception.Message.Trim()))" }
+}
+
 function Install-Plugin($dir) {
     $target = Join-Path $dir $name; $n = 1
     while (Test-Path -LiteralPath "$target.old$n") { Remove-Item -LiteralPath "$target.old$n" -Force -ErrorAction SilentlyContinue; $n++ }
-    $old = "$target.old$n"
+    $old = "$target.old$n"; $started = $false
     try {
         if (Test-Path -LiteralPath $target) { Move-Item -LiteralPath $target $old -Force }   # possible even while it is in use
-        Copy-Item -LiteralPath $source $target; Unblock-File -LiteralPath $target
+        $started = $true; Copy-Item -LiteralPath $source $target; Unblock-File -LiteralPath $target
     } catch {
-        if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $target)) { Move-Item -LiteralPath $old $target }
-        return "could not write to the folder, so nothing was changed. If it needs administrator rights, right-click install.cmd and choose 'Run as administrator'.`n      ($($_.Exception.Message.Trim()))"
+        $why = $_.Exception.Message.Trim(); $undone = if ($started) { Undo-Install $target $old } else { 'Nothing was changed.' }
+        return "could not write to the folder. If it needs administrator rights, right-click install.cmd and choose 'Run as administrator'.`n      ($why)`n  $undone"
     }
     try { $problem = Test-Plugin $dir } catch { $problem = "the test could not run: $($_.Exception.Message)" }
-    if ($problem) {
-        Remove-Item -LiteralPath $target -Force
-        if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old $target; return "$problem`n  The version that was there before is back in place." }
-        return "$problem`n  RAMjet was taken out again."
-    }
+    if ($problem) { return "$problem`n  $(Undo-Install $target $old)" }
     Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
 }
 
@@ -158,7 +167,8 @@ foreach ($dir in $usable) {
     if ($Remove) { $problem = Remove-Plugin $dir } else { Write-Host '  Installing and testing...'; $problem = Install-Plugin $dir }
     if ($problem) { $failed++; Write-Host "  Failed: $problem" }
     elseif ($Remove) { Write-Host '  Removed.' }
-    else { Write-Host '  Works: the test model gives the same answers with and without it.' }
+    elseif (Test-Server $dir) { Write-Host '  Works: the test model gives the same answers with and without it.' }
+    else { Write-Host '  Installed, and llama.cpp loads it. The test with a model needs llama-server.exe, which is not in this folder, so it was skipped.' }
 }
 if (-not $Remove -and $failed -lt $usable.Count) {
     Write-Host "`nTo use it, add --device RAMjet when you start llama.cpp:`n  llama-server -m your-model.gguf --device RAMjet`nWithout that, llama.cpp runs exactly as before. It helps with BF16, F16 and FP32 models; quantized ones run as usual."
