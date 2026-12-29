@@ -16,7 +16,7 @@ function Find-Llama {
     $dirs = @()
     foreach ($p in $programs) {
         Get-Command $p -All -ErrorAction SilentlyContinue | ForEach-Object {
-            $item = Get-Item $_.Source; $dirs += $item.DirectoryName
+            $item = Get-Item -LiteralPath $_.Source; $dirs += $item.DirectoryName
             if ($item.Target) { $dirs += Split-Path @($item.Target)[0] }   # winget puts links on the PATH
         }
     }
@@ -43,12 +43,14 @@ function Get-Obstacle($dir) {
 # Runs the test model in this folder's llama-server on one device. Returns the generated tokens and what the plugin said.
 function Invoke-Test($dir, $device) {
     $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback, 0); $listener.Start(); $port = $listener.LocalEndpoint.Port; $listener.Stop()
-    $log = [IO.Path]::GetTempFileName(); $out = [IO.Path]::GetTempFileName()
     $web = New-Object Net.WebClient; $web.Proxy = $null; $url = "http://127.0.0.1:$port"
-    $p = Start-Process -FilePath (Join-Path $dir 'llama-server.exe') -WorkingDirectory $dir -WindowStyle Hidden -PassThru -RedirectStandardError $log -RedirectStandardOutput $out `
-        -ArgumentList "-m `"$model`" --device $device --host 127.0.0.1 --port $port -c 1024 -np 1"
+    # Not Start-Process: it takes [ and ] in folder names for wildcards.
+    $start = New-Object Diagnostics.ProcessStartInfo (Join-Path $dir 'llama-server.exe'), "-m `"$model`" --device $device --host 127.0.0.1 --port $port -c 1024 -np 1"
+    $start.WorkingDirectory = $dir; $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $start.RedirectStandardError = $true; $start.StandardOutputEncoding = $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p = [Diagnostics.Process]::Start($start); $output = $p.StandardOutput.ReadToEndAsync(), $p.StandardError.ReadToEndAsync()
     try {
-        $null = $p.Handle; $end = (Get-Date).AddSeconds(90); $ready = $false; $tokens = @()
+        $end = (Get-Date).AddSeconds(90); $ready = $false; $tokens = @()
         while (-not $ready) {
             if ($p.HasExited) { throw "llama-server stopped with code $($p.ExitCode)" }
             if ((Get-Date) -gt $end) { throw 'llama-server did not get ready in 90 seconds' }
@@ -65,14 +67,14 @@ function Invoke-Test($dir, $device) {
     } catch { $failure = $_.Exception.GetBaseException().Message } finally {
         if (-not $p.HasExited) { $p.Kill() }; $p.WaitForExit()
     }
-    $said = @(Get-Content $log, $out | Select-String 'RAMjet:' | ForEach-Object { $_.Line -replace '^.*?RAMjet:', 'RAMjet:' })
+    $lines = $output | ForEach-Object { $_.Result -split '\r?\n' }
+    $said = @($lines | Where-Object { $_ -match 'RAMjet:' } | ForEach-Object { $_ -replace '^.*?RAMjet:', 'RAMjet:' })
     if ($failure) {
         $why = $said | Select-Object -Unique
-        if (-not $why) { $why = Get-Content $log, $out | Where-Object { $_ -match 'error|invalid|fail|abort' } | Select-Object -First 3 }
+        if (-not $why) { $why = $lines | Where-Object { $_ -match 'error|invalid|fail|abort' } | Select-Object -First 3 }
         if ($why -match 'invalid device') { $why = 'llama.cpp could not load the plugin' }
         $failure = (@($failure) + $why) -join "`n      "
     }
-    Remove-Item $log, $out -ErrorAction SilentlyContinue
     [pscustomobject]@{ Tokens = $tokens -join '|'; Said = $said; Failure = $failure }
 }
 
@@ -103,7 +105,7 @@ function Install-Plugin($dir) {
         if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $target)) { Move-Item -LiteralPath $old $target }
         return "could not write to the folder, so nothing was changed. If it needs administrator rights, right-click install.cmd and choose 'Run as administrator'.`n      ($($_.Exception.Message.Trim()))"
     }
-    $problem = Test-Plugin $dir
+    try { $problem = Test-Plugin $dir } catch { $problem = "the test could not run: $($_.Exception.Message)" }
     if ($problem) {
         Remove-Item -LiteralPath $target -Force
         if (Test-Path -LiteralPath $old) { Move-Item -LiteralPath $old $target; return "$problem`n  The version that was there before is back in place." }
