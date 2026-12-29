@@ -48,8 +48,8 @@ was found in popular files, and measurements.
 
 Expert matrices are kept compressed too. Writing text decodes only the experts each token uses, and was 20 to 25% faster
 for realistic shapes where the whole model fits either way. Long prompts were 7% faster to 70% slower at the default
-batch size, depending on the model. When some experts stay on the CPU, those set the pace: more layers fit on the GPU,
-but the gain is small.
+batch size, depending on the model. When some experts stay on the CPU, they set most of the pace, but more of the
+model fits on the GPU: LFM2.5 wrote 26% faster with 0.1.2.
 
 Rounding in a different order can tip the choice of an expert, so a text may differ from normal llama.cpp's now and
 then. The difference is smaller than between llama.cpp's own two attention methods. `experts.log` has the measurements.
@@ -59,8 +59,11 @@ then. The difference is smaller than between llama.cpp's own two attention metho
 Every matrix is compressed while loading, then decoded and compared with the original before it is used. One that would
 shrink by less than 3% is kept as it is (`RAMJET_MIN_SAVING=<percent>` changes that).
 
-llama.cpp plans memory before it hands over any weights. For F16 and FP32 the plugin looks into the file named on the
-command line or in `LLAMA_ARG_MODEL`; if it finds none, it plans for the largest size.
+llama.cpp plans memory before it hands over any weights. So the plugin looks into the file named on the command line or
+in `LLAMA_ARG_MODEL`, and runs the encoder's tables over small samples of up to 32 matrices. That came out 0 to 2% above
+the real size for eight test files. If it finds no file, it plans with 11 bits per weight for BF16, 14 for F16 and 27
+for FP32. The context and working memory are ordinary CUDA buffers, but come from a buffer type of the plugin's own
+device, `RAMjet_plain`: llama.cpp adds memory up by device, and up to 0.1.1 it left them out of its plan.
 
 Long prompts are read faster with `-ub 2048`, since each batch decodes the model once.
 
@@ -72,7 +75,7 @@ Long prompts are read faster with `-ub 2048`, since each batch decodes the model
 - `make_gguf.py`: BF16 `.gguf` from a Qwen3 folder. From that, `make_test.py` makes files whose label and content differ,
   and `make_moe.py` mixture-of-experts files.
 
-Built against b13043. Tested on Windows with the CUDA 13.5 builds b13043, b13095 and b13792 (28 December 2026) and the
+Built against b13043. Tested on Windows with the CUDA 13.5 builds b13043, b13095 and b13792 (29 December 2026) and the
 CUDA 12.4 build b13792, with Qwen3, Granite 3.1 and LFM2.5, all on one RTX 4070 Laptop. Other GPUs from Turing (GTX 16,
 RTX 20) on should work but are untested.
 

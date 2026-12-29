@@ -17,14 +17,14 @@ only been tested inside Windows (WSL).** Reports from other GPUs and from PCs th
 | BF16, or F16 / FP32 made from BF16 (most language models) | about a third less than as plain BF16 | faster in most tests |
 | F16 with true F16 precision | about 14% less | 5 to 15% slower |
 | FP32 with true FP32 precision (rare) | about 16% less | about the same |
-| Quantized: Q8_0, Q4_K_M and so on | no change | no change |
+| Quantized: Q8_0, Q4_K_M and so on | almost no change | the same or slightly slower: leave RAMjet off |
 
 It helps most when a model does not quite fit on your GPU without it. You don't need to know what your file holds:
 RAMjet looks at the weights while loading and compresses only what gets smaller.
 
 ## Measured
 
-RTX 4070 Laptop with 8 GB, Windows, llama.cpp b13043, one user:
+RTX 4070 Laptop with 8 GB, Windows, llama.cpp b13043, one user, a context of 4,096 tokens:
 
 | Model | | Without RAMjet | With RAMjet |
 |---|---|---|---|
@@ -34,7 +34,7 @@ RTX 4070 Laptop with 8 GB, Windows, llama.cpp b13043, one user:
 | Qwen3-4B, FP32 file | speed, automatic settings | 4.5 tokens/s | **36.4 tokens/s** |
 | Granite 3.1 3B A800M, F16 file | speed | 84 tokens/s | **105 tokens/s** |
 | Granite 3.1 3B A800M, F16 file | GPU memory | 6,145 MB | **4,841 MB** |
-| LFM2.5 8B A1B, BF16 | speed, automatic settings | 27.9 tokens/s | **29.0 tokens/s** |
+| LFM2.5 8B A1B, BF16 | speed, automatic settings | 25.8 tokens/s | **32.6 tokens/s** |
 
 Granite and LFM2.5 are mixture-of-experts models. Granite fits on the GPU either way, LFM2.5 does not fit either way.
 
@@ -76,6 +76,9 @@ Add `--device RAMjet` when you start llama.cpp:
 `-dev RAMjet` is the short form. In programs that start llama.cpp for you, add it to their extra arguments, or set the
 environment variable `LLAMA_ARG_DEVICE` to `RAMjet`. Without it, llama.cpp runs exactly as before. A line starting with
 `RAMjet:` tells what was done with your model.
+
+The context, llama.cpp's memory of the conversation, needs GPU memory too. If your model only just misses fitting, a
+smaller one can make it fit and run much faster, for example `-c 8192`.
 
 ## What does not work yet
 

@@ -66,3 +66,28 @@ held. It now runs as one block. Runs that lost an expert, 512 tokens x 8 (896 ex
                             384 experts          1528 of 25100 / 0 of 25250
                             896 experts          1608 of 25100 / 0 of 25300
 The results above were not affected: Granite, 60 prompts, gave exactly the same numbers with the plugin from before and after.
+
+== Two flaws in 0.1.0 and 0.1.1, fixed in 0.1.2, 29 December 2026
+1. llama.cpp adds planned memory up by device. The context and working memory of the plugin's device came from a buffer type
+of CUDA0, so they were left out of the plan. Everything above was measured with -c 4096, where that rarely mattered.
+RTX 4070 Laptop, 8 GB, b13043, no settings at all (llama.cpp picks the context), tokens/s and context:
+                                      without RAMjet      0.1.1               0.1.2
+  Qwen3-4B, BF16                      14.7   (4096)       16.1  (40960)       38    (5120)
+  Granite 3.1 3B A800M, F16 file      78     (4096)       63    (131072)      117   (25088)
+  Qwen4 35B A3B, IQ4_XS               28.5   (4096)       does not start      27.5  (4096)
+                                                          (plans a context of 1048576)
+Expected and real size of the compressed weights with their scratch space, in MB, now that samples of the file are used:
+  Qwen3-0.6B BF16   840.5  828.4      with its weights spread out, BF16   974.6  962.6
+  Qwen3-4B BF16    5471.0 5468.8      F16, full precision (noise)        1065.2 1046.5
+  Granite F16      4598.6 4592.8      F32 holding BF16 data               846.6  834.7
+  LFM2.5 BF16      6143.9 6106.9      BF16, F16 and F32 mixed            1506.0 1489.0
+
+2. With experts on the CPU, the GPU's work comes in one graph or more per layer. The plugin kept 8 recordings, and recorded
+only a graph that came twice in a row, so here it replayed nothing. It now keeps up to 128, limited by their total size
+(about 100 MB of GPU memory at most in a test with 98 prompt lengths; 36 MB before). Tokens/s, 250 tokens, no settings:
+                                      without RAMjet      before              after
+  LFM2.5 8B A1B, BF16                 24.6                25.8                29.6 to 32.6
+  Qwen4 35B A3B, IQ4_XS               28.5 to 31.3        21.9                26.1 to 29.2
+LFM2.5 with compare.py and -c 4096, two runs each: 25.8 without RAMjet, 32.6 with it; 1560-token prompt 445 and 552.
+Replayed or not (RAMJET_NO_GRAPHS=1), every one of several thousand tokens had identical probabilities, with everything on
+the GPU, with half of the layers or experts on the CPU, and with the context on the CPU.

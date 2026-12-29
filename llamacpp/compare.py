@@ -1,5 +1,6 @@
 """Same prompts through normal llama.cpp (CUDA0) and the plugin (RAMjet): text, speed and GPU memory.
-python compare.py LLAMA_BIN MODEL.gguf [TOKENS] [llama-server arguments, e.g. -ngl 99]"""
+python compare.py LLAMA_BIN MODEL.gguf [TOKENS] [llama-server arguments]
+Without arguments llama.cpp picks the context and what goes on the GPU. The logs were measured with -c 4096."""
 import subprocess,sys,os,time,json,urllib.request
 from pathlib import Path
 here=Path(__file__).resolve().parent;binary,model=Path(sys.argv[1]),sys.argv[2];n=int(sys.argv[3]) if len(sys.argv)>3 else 96;PORT=8431;windows=os.name=='nt'
@@ -9,7 +10,7 @@ def ask(path,body=None):
     return json.load(urllib.request.urlopen(q,timeout=120))
 def serve(device):
     log=here/'build'/('%s.log'%device)
-    with open(log,'w') as f:p=subprocess.Popen([str(binary/('llama-server.exe' if windows else 'llama-server')),'-m',model,'--device',device,'--host','127.0.0.1','--port',str(PORT),'-c','4096','-np','1','--no-webui','-lv','4',*sys.argv[4:]],stdout=f,stderr=subprocess.STDOUT,env={**os.environ,'GGML_BACKEND_PATH':str(here/'build'/('rans.dll' if windows else 'librans.so'))})
+    with open(log,'w') as f:p=subprocess.Popen([str(binary/('llama-server.exe' if windows else 'llama-server')),'-m',model,'--device',device,'--host','127.0.0.1','--port',str(PORT),'-np','1','--no-webui','-lv','4',*sys.argv[4:]],stdout=f,stderr=subprocess.STDOUT,env={**os.environ,'GGML_BACKEND_PATH':str(here/'build'/('rans.dll' if windows else 'librans.so'))})
     try:
         start=time.time()
         while 1:
