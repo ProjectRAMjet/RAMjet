@@ -34,28 +34,31 @@ find_llama() {
     } | while IFS= read -r p; do p=$(dirname "$(readlink -f "$p")"); printf '%s %s\n' "$(stat -c %d:%i "$p")" "$p"; done | sort -u -k1,1 | cut -d' ' -f2- | sort
 }
 
+# Prints the libraries that this file needs and the system does not find.
+missing() { "${user[@]}" ldd "$1" 2> /dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found.*/\1/p' | sort -u | tr '\n' ' '; }
+explain() {
+    case $1 in
+        *libcuda.so*) echo 'the NVIDIA driver is missing (libcuda.so.1)'; return;;
+        *libllama*|*libggml*|*libmtmd*) set -- "$1" 'They belong to llama.cpp itself: the system does not look in the folder they were installed in.';;
+        *libcudart*|*libcublas*) set -- "$1" 'llama.cpp offers them as a separate download, cudart-llama-....tar.gz. Put them into this folder.';;
+        *libssl.so.3*) set -- "$1" 'They belong to OpenSSL 3. Your distribution may offer it as a package next to its newer version.';;
+    esac
+    echo "llama.cpp cannot run on the GPU here, because these files are missing: $1"; [ $# -lt 2 ] || echo "      $2"
+}
+
 # Prints why the plugin cannot work in this folder, or nothing if it can.
 obstacle() {
-    local p base cuda missing
+    local p base cuda gone
     p=$(program "$1") || { echo 'there is no llama.cpp program in it'; return; }
+    gone=$(missing "$p"); [ -z "$gone" ] || { explain "$gone"; return; }
     if has "$1" 'libggml-base.so*'; then base=$1
     else base=$("${user[@]}" ldd "$p" 2> /dev/null | sed -n 's/.*libggml-base\.so.* => \(\/.*\) (.*/\1/p' | head -1); base=${base:+$(dirname "$base")}; fi
     [ -n "$base" ] || { echo 'this llama.cpp was built as one piece and cannot load plugins'; return; }
-    cuda=$(find -L "$1" "$base" -maxdepth 1 -name 'libggml-cuda*.so' 2> /dev/null | head -1)
-    [ -n "$cuda" ] || cuda=$(find -L "$base" -maxdepth 3 -name 'libggml-cuda*.so' 2> /dev/null | head -1)
+    cuda=$(find -L "$1" "$base" -maxdepth 1 -name 'libggml-cuda*.so*' 2> /dev/null | head -1)
+    [ -n "$cuda" ] || cuda=$(find -L "$base" -maxdepth 3 -name 'libggml-cuda*.so*' 2> /dev/null | head -1)
     [ -n "$cuda" ] || { echo 'this is not a CUDA build of llama.cpp'; return; }
-    missing=$({ "${user[@]}" ldd "$p"; "${user[@]}" ldd "$cuda"; } 2> /dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found.*/\1/p' | sort -u | tr '\n' ' '); missing=${missing% }
-    case $missing in
-        '') ;;
-        *libcuda.so*) echo 'the NVIDIA driver is missing (libcuda.so.1)';;
-        *libcudart*|*libcublas*)
-            echo "llama.cpp cannot use the GPU yet, because these files are missing: $missing"
-            echo '      llama.cpp offers them as a separate download, cudart-llama-....tar.gz. Put them into this folder.';;
-        *libssl.so.3*)
-            echo "llama.cpp does not start here, because these files are missing: $missing"
-            echo '      They belong to OpenSSL 3. Your distribution may offer it as a package next to its newer version.';;
-        *) echo "llama.cpp does not start here, because these files are missing: $missing";;
-    esac
+    # By the time llama.cpp loads this one, its own libraries are there, wherever they lie.
+    gone=$(missing "$cuda" | tr ' ' '\n' | grep -v '^libggml' | tr '\n' ' '); [ -z "${gone// /}" ] || explain "$gone"
 }
 
 # Sends one request to the test server and prints the answer: ask PATH [JSON]

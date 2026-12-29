@@ -76,9 +76,12 @@ Built against b13043. Tested on Windows with the CUDA 13.5 builds b13043, b13095
 CUDA 12.4 build b13792, with Qwen3, Granite 3.1 and LFM2.5, all on one RTX 4070 Laptop. Other GPUs from Turing (GTX 16,
 RTX 20) on should work but are untested.
 
-On Linux, tested with the official CUDA 13.5 build b13792 on Ubuntu 24.04 and Fedora 45, both inside Windows (WSL 2). One
-library serves both; it needs glibc 2.29 or newer. Not tested: Linux without Windows, and llama.cpp compiled by its user.
-Fedora 45 has no OpenSSL 3, which that official build of llama.cpp needs to start, with or without the plugin.
+On Linux, tested with the official CUDA 13.5 build b13792 on Ubuntu 24.04 and Fedora 45, and on Ubuntu with b13792
+compiled with its usual settings (reusing the CUDA library of the official build), in its build folder, installed, and
+with its backends in a folder of their own as distributions package it. All inside Windows (WSL 2); not tested on Linux
+without Windows. One library serves all of these; it needs glibc 2.29 or newer. A llama.cpp built as one piece
+(`-DBUILD_SHARED_LIBS=OFF`) cannot load plugins. Fedora 45 has no OpenSSL 3, which the official build needs to start,
+with or without the plugin.
 
 Not done yet: FP8 and 4-bit data inside BF16 files, FP8 files, more than one GPU, LoRA adapters, matrices whose
 rows do not split evenly (all experts of gpt-oss, some of Gemma 4), expert stacks of more than 2^31 weights
