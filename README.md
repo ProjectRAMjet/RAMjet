@@ -79,8 +79,10 @@ can tip the choice of an expert. The difference was smaller than between llama.c
 A BF16 weight is one sign bit, seven mantissa bits and eight exponent bits. Sign and mantissa are close to random, but
 the exponents of a trained model fall into a few common values and need less than 3 bits each. RAMjet codes them with
 [rANS](https://arxiv.org/abs/1311.2540), and its CUDA kernels decode the weights in the middle of the multiplication, in
-the GPU's registers. The expanded matrix never exists in memory. Reading less memory saves about as much time as the
-decoding costs, or more.
+the GPU's registers. Reading less memory saves about as much time as the decoding costs, or more.
+
+That is how text is written, token by token. Longer prompts are read in batches, and there it is faster to expand a
+matrix once for the whole batch. RAMjet then uses one scratch space, which holds one matrix at a time.
 
 [DFloat11](https://github.com/LeanModels/DFloat11) showed before us that BF16 models can run losslessly compressed on a
 GPU, using Huffman codes. [RESEARCH.md](RESEARCH.md) has a comparison with it.
