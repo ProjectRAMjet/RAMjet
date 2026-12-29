@@ -156,10 +156,11 @@ template<int K,bool GROUPED> __device__ __forceinline__ void expertdots(DATA,EXP
  }
 }
 // For larger batches: which experts are needed at all, and those decoded whole, for the CUDA backend's own product.
+// Runs as one block of 1024 threads, so that every flag is cleared before any is set: __syncthreads only waits within a block.
 extern "C" __global__ void needed(const int* ids,int stride,int slots,int tokens,int experts,int* flags){
- int me=blockIdx.x*blockDim.x+threadIdx.x;if(me<experts)flags[me]=0;
+ int me=threadIdx.x;if(me<experts)flags[me]=0;
  __syncthreads();
- for(int p=me;p<slots*tokens;p+=gridDim.x*blockDim.x){int e=ids[p/slots*stride+p%slots];if(e>=0)flags[e]=1;}
+ for(int p=me;p<slots*tokens;p+=1024){int e=ids[p/slots*stride+p%slots];if(e>=0)flags[e]=1;}
 }
 extern "C" __global__ void restore_needed(DATA,const u* low,int K,int format,void* out,int n,int L,int per,const int* flags){
  LANE;if(warp>=n/(32*L)||!flags[warp/per])return;

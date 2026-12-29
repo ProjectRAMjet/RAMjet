@@ -37,8 +37,22 @@ def main():
                 for r in results:
                     e=float((r.double()-want).abs().max()/scale);assert e<2e-6,(cols,K,tokens,e);assert not r[pick<0].any()
                 assert t.equal(results[0],results[1]) # sharing a decode never changes a result
-                used=new(E);run('needed',1024,256,ids,E+3,slots,tokens,E,used);assert t.equal(used>0,t.bincount(pick[pick>=0].flatten(),minlength=E)>0)
+                used=new(E);run('needed',1024,1024,ids,E+3,slots,tokens,E,used);assert t.equal(used>0,t.bincount(pick[pick>=0].flatten(),minlength=E)>0)
                 whole=t.zeros(n,device='cuda');run('restore_needed',warps*32,128,*d,low,K,2,whole,n,L,rows*R,used);assert t.equal(whole.view(t.int32).view(E,-1),z.view(E,-1)*(used>0)[:,None])
                 count+=1
-    print(count,'cases passed')
+    print(count,'cases passed');marks(g)
+def marks(g):
+    """No needed expert may be missed while other work of uneven length fills the GPU, so that blocks start at different times."""
+    f=P();other=driver.build('extern "C" __global__ void busy(int n,int* out){unsigned v=blockIdx.x*2654435761u+n;v^=v>>13;v*=1540483477u;v^=v>>15;float x=threadIdx.x;for(unsigned i=0;i<v%64*300;i++)x=x*1.0001f+.5f;if(x==-1)*out=1;}')
+    driver.check(driver.drv.cuModuleGetFunction(c.byref(f),other,b'busy'));side=t.cuda.Stream();junk=new(4)
+    for E in(128,896):
+        used=new(E);lost=t.zeros((),dtype=t.int64,device='cuda');wide=(t.arange(1,E+1,device='cuda')**-1.2).log();sets=[]
+        for _ in range(20):sets.append((wide-(-t.rand(512,E,device='cuda',generator=g).log()).log()).topk(8,1).indices.int()) # some experts are picked only a few times
+        want=[t.bincount(i.flatten(),minlength=E)>0 for i in sets]
+        for n in range(400):
+            for k in range(3):a=[c.c_int(n),P(junk.data_ptr())];driver.check(driver.drv.cuLaunchKernel(f,4000,1,1,256,1,1,0,P(side.cuda_stream),(P*2)(*(c.addressof(x) for x in a)),None))
+            for i in range(20):run('needed',1024,1024,sets[i],8,8,512,E,used);lost+=(want[i]!=(used!=0)).any()
+            t.cuda.synchronize()
+        assert not lost,(E,int(lost),'of 8000 runs marked the wrong experts')
+    print('16000 runs on a busy GPU marked the right experts')
 if __name__=='__main__':main()

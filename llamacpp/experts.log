@@ -55,3 +55,14 @@ None: gpt-oss-20b (rows of 2880 do not split evenly), DeepSeek-V3.1 (more than 2
 - With the GPU full, Windows sometimes refuses a piece of memory while weights are loading, and that piece stays unusable.
   The plugin stopped, in 14 of 22 loads of LFM2.5 with too much on the GPU. It now asks for a new piece and warns that
   running this full is slow: 11 of 11 such loads started.
+
+== A race fixed after a review by OpenAI's Codex, 28 December 2026
+For larger batches, one kernel cleared the list of needed experts and then marked them, in four blocks that did not wait for
+each other. A block starting late could clear a mark, and that expert was then multiplied with whatever the scratch space
+held. It now runs as one block. Runs that lost an expert, 512 tokens x 8 (896 experts: 1024 x 8), before / after the fix:
+  GPU otherwise idle, 40 to 896 experts          0 of 21000 / 0 of 21000
+  GPU filled by other work, 40 experts           0 of 24500 / 0 of 25325
+                            128 experts          668 of 24950 / 0 of 25475
+                            384 experts          1528 of 25100 / 0 of 25250
+                            896 experts          1608 of 25100 / 0 of 25300
+The results above were not affected: Granite, 60 prompts, gave exactly the same numbers with the plugin from before and after.
