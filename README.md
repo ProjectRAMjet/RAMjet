@@ -4,10 +4,11 @@ RAMjet lets [llama.cpp](https://github.com/ggml-org/llama.cpp) run full-precisio
 GPU memory, usually without slowing them down. The weights stay compressed on the GPU while the model runs, and they are
 **exactly** the weights in your file: this is not quantization.
 
-It is a plugin for Windows and NVIDIA GPUs. It works on ordinary `.gguf` files without converting them, and it changes
-none of llama.cpp's own files.
+It is a plugin for NVIDIA GPUs, on Windows and Linux. It works on ordinary `.gguf` files without converting them, and it
+changes none of llama.cpp's own files.
 
-**This is an early version. So far it has been tested on one GPU, an RTX 4070 Laptop.**
+**This is an early version. So far it has been tested on one GPU, an RTX 4070 Laptop. The Linux version is new and has
+only been tested inside Windows (WSL).** Reports from other GPUs and from PCs that run Linux directly are very welcome.
 
 ## Will it help me?
 
@@ -23,7 +24,7 @@ RAMjet looks at the weights while loading and compresses only what gets smaller.
 
 ## Measured
 
-RTX 4070 Laptop with 8 GB, llama.cpp b13043, one user:
+RTX 4070 Laptop with 8 GB, Windows, llama.cpp b13043, one user:
 
 | Model | | Without RAMjet | With RAMjet |
 |---|---|---|---|
@@ -43,13 +44,28 @@ mixture-of-experts models were read between 7% faster and 70% slower. All measur
 
 ## Install
 
-You need 64-bit Windows, an NVIDIA GTX 16, RTX 20 or newer, and a CUDA build of llama.cpp.
+You need an NVIDIA GTX 16, RTX 20 or newer, and a CUDA build of llama.cpp. Get RAMjet from the
+[releases page](../../releases).
 
-1. Download `RAMjet-llamacpp-win-x64.zip` from the [releases page](../../releases) and unpack it.
-2. Double-click `install.cmd`. It looks for llama.cpp on your computer, shows what it found, and asks before adding
-   anything. Then it runs a tiny test model with and without RAMjet, and takes RAMjet out again if the answers differ.
+**Windows** (64-bit)
 
-It adds one file, `ggml-metal-ramjet.dll`, next to llama.cpp's own. `uninstall.cmd` removes it.
+1. Download `RAMjet-llamacpp-win-x64.zip` and unpack it.
+2. Double-click `install.cmd`.
+
+**Linux** (x86-64)
+
+1. Download `RAMjet-llamacpp-linux-x64.tar.gz` and unpack it: `tar xf RAMjet-llamacpp-linux-x64.tar.gz`
+2. Run `./install.sh` in the unpacked folder.
+
+Either one looks for llama.cpp on your computer, shows what it found, and asks before adding anything. Then it runs a
+tiny test model with and without RAMjet, and takes RAMjet out again if the answers differ.
+
+It adds one file next to the llama.cpp programs: `ggml-metal-ramjet.dll` on Windows, `libggml-metal-ramjet.so` on Linux.
+`uninstall.cmd` or `./install.sh --remove` takes it out.
+
+On Linux, RAMjet works with llama.cpp's official CUDA builds and with ones you compile yourself, unless you build with
+`-DBUILD_SHARED_LIBS=OFF`. The official builds come as two downloads, `llama-...` and `cudart-llama-...`, whose files
+belong in one folder. They also need OpenSSL 3, which very new distributions such as Fedora 45 no longer come with.
 
 ## Use
 
@@ -63,7 +79,7 @@ environment variable `LLAMA_ARG_DEVICE` to `RAMjet`. Without it, llama.cpp runs 
 
 ## What does not work yet
 
-- Linux, AMD and Intel GPUs, and more than one GPU.
+- AMD and Intel GPUs, and more than one GPU.
 - LoRA adapters. Run these, and models spread over several GPUs, without `--device RAMjet`.
 - gpt-oss, DeepSeek-V3 and parts of Gemma 4: their expert matrices have shapes RAMjet leaves uncompressed.
 
