@@ -1,13 +1,32 @@
-# rANS plugin for llama.cpp (prototype)
+# RAMjet: rANS-compressed weights in llama.cpp (prototype)
 
 Keeps the BF16, F16 and FP32 matrices of a `.gguf` compressed in GPU memory and multiplies straight from them. No
-conversion and no change to llama.cpp: it is one DLL that adds a device, `RANS0`, which wraps llama.cpp's own CUDA
+conversion and no change to llama.cpp: it is one DLL that adds a device, `RAMjet`, which wraps llama.cpp's own CUDA
 backend.
 
-    set GGML_BACKEND_PATH=<this folder>\build\rans.dll
-    llama-server -m model-F16.gguf --device RANS0
+    llama-server -m model-F16.gguf --device RAMjet      (or -dev RAMjet, for short)
 
-Without `--device RANS0`, llama.cpp behaves as usual. Tensors in other formats go to the CUDA backend untouched.
+Without `--device RAMjet`, llama.cpp does not even load it. Tensors in other formats go to the CUDA backend untouched. One
+line starting with `RAMjet:` tells what was done with the model, also when there was nothing to gain.
+
+## Installing
+
+`build.sh`, then `package.sh`, make `build/RAMjet-llamacpp-win-x64.zip`. Whoever unpacks it and double-clicks
+`install.cmd` gets RAMjet added to the llama.cpp folders on their computer, after being asked. `uninstall.cmd` takes it
+out.
+
+- **One file is added, nothing is changed.** llama.cpp loads backends by file name, so the DLL is installed as
+  `ggml-metal-ramjet.dll`: Metal only exists on Macs, which leaves that name free on Windows. It tells llama.cpp to skip
+  it unless `RAMjet` is on the command line or in `LLAMA_ARG_DEVICE`.
+- **Every install is tested.** A tiny expert model with random weights must give the same tokens with and without the
+  plugin. If not, the plugin is taken out again, or the version from before is put back.
+- **Other llama.cpp versions:** while loading, the plugin compares the internal structures it uses with what llama.cpp's
+  own functions say, and declines if they differ.
+
+A bare `--RAMjet` is not possible for a plugin: llama.cpp refuses options it does not know, mostly before it loads any
+plugin.
+
+For development, `GGML_BACKEND_PATH=<this folder>\build\rans.dll` loads the plugin without installing it.
 
 ## What decides the size is the content, not the label
 
@@ -30,13 +49,13 @@ for realistic shapes where the whole model fits either way. Long prompts were 7%
 batch size, depending on the model. When some experts stay on the CPU, those set the pace: more layers fit on the GPU,
 but the gain is small.
 
-Rounding in a different order can tip the choice of an expert, so a text may differ from normal llama.cpp's now and then. The
-difference is smaller than between llama.cpp's own two attention methods. `experts.log` has the measurements.
+Rounding in a different order can tip the choice of an expert, so a text may differ from normal llama.cpp's now and
+then. The difference is smaller than between llama.cpp's own two attention methods. `experts.log` has the measurements.
 
 ## Good to know
 
 Every matrix is compressed while loading, then decoded and compared with the original before it is used. One that would
-shrink by less than 3% is kept as it is (`RANS_MIN_SAVING=<percent>` changes that).
+shrink by less than 3% is kept as it is (`RAMJET_MIN_SAVING=<percent>` changes that).
 
 llama.cpp plans memory before it hands over any weights. For F16 and FP32 the plugin looks into the file named on the
 command line or in `LLAMA_ARG_MODEL`; if it finds none, it plans for the largest size.
@@ -44,14 +63,17 @@ command line or in `LLAMA_ARG_MODEL`; if it finds none, it plans for the largest
 Long prompts are read faster with `-ub 2048`, since each batch decodes the model once.
 
 - `rans.cpp`: the plugin. `rans.cu`: its kernels, appended to `../codec.cu`.
-- `build.sh`: build it. `compare.py`: compare text, speed and memory with normal llama.cpp.
+- `build.sh`: build it. `package.sh`: make the zip from it and `installer/`.
+- `compare.py`: compare text, speed and memory with normal llama.cpp.
 - `test_experts.py`: check the expert kernels against PyTorch.
 - `make_gguf.py`: BF16 `.gguf` from a Qwen3 folder. From that, `make_test.py` makes files whose label and content differ,
   and `make_moe.py` mixture-of-experts files.
 
-A DLL built for one version of llama.cpp's backend interface is refused by others. Built and tested with b13043 on
-Windows, with Qwen3, Granite 3.1 and LFM2.5.
+Built against b13043. Tested on Windows with the CUDA 13.5 builds b13043, b13095 and b13792 (28 December 2026) and the
+CUDA 12.4 build b13792, with Qwen3, Granite 3.1 and LFM2.5, all on one RTX 4070 Laptop. Other GPUs from Turing (GTX 16,
+RTX 20) on should work but are untested.
 
-Not done yet: FP8 and 4-bit data inside BF16 files, FP8 files, more than one GPU, LoRA adapters, matrices whose rows do not
-split evenly (all experts of gpt-oss, some of Gemma 4), expert stacks of more than 2^31 weights (DeepSeek-V3). These stay
-uncompressed, and models that need more than one GPU or LoRA should be run without the plugin.
+Not done yet: Linux, FP8 and 4-bit data inside BF16 files, FP8 files, more than one GPU, LoRA adapters, matrices whose
+rows do not split evenly (all experts of gpt-oss, some of Gemma 4), expert stacks of more than 2^31 weights
+(DeepSeek-V3). Such matrices stay uncompressed, and models that need more than one GPU or LoRA should be run without the
+plugin.

@@ -1,6 +1,7 @@
-// llama.cpp backend plugin: keeps BF16, F16 and FP32 weights rANS-compressed in GPU memory and multiplies straight from them.
+// RAMjet, a llama.cpp backend plugin: keeps BF16, F16 and FP32 weights rANS-compressed in GPU memory and multiplies straight from them.
 // Everything else goes to llama.cpp's own CUDA backend, which this device wraps.
-// Load with GGML_BACKEND_PATH=<this dll>, turn on with --device RANS0. Built against ggml backend API 3 (b13043).
+// Turn on with --device RAMjet. llama.cpp finds this DLL by itself when it lies next to it as ggml-metal-ramjet.dll, or
+// anywhere through GGML_BACKEND_PATH. Built against ggml backend API 3 (b13043).
 #include "ggml-backend-impl.h"
 #include <cuda.h>
 #include <stdlib.h>
@@ -12,9 +13,12 @@ typedef unsigned int u32;typedef long long i64;
 extern "C" { int _fltused=0x9875; GGML_API void ggml_log_internal(enum ggml_log_level level,const char* format,...);
  __declspec(dllimport) void __stdcall Sleep(u32 ms);__declspec(dllimport) const wchar_t* __stdcall GetCommandLineW();
  __declspec(dllimport) int __stdcall WideCharToMultiByte(u32 page,u32 flags,const wchar_t* w,int nw,char* c,int nc,const char*,int*); }
-#define SAY(...) ggml_log_internal(GGML_LOG_LEVEL_INFO,__VA_ARGS__)
-#define FULL "rans: GPU memory is full. Put less on the GPU (lower -ngl, or higher --n-cpu-moe for expert models), or leave the split to llama.cpp"
-#define CU(x) do{CUresult r_=(x);if(r_){const char* m_="";cuGetErrorString(r_,&m_);if(r_==CUDA_ERROR_OUT_OF_MEMORY)GGML_ABORT(FULL);GGML_ABORT("rans: %s failed: %s",#x,m_);}}while(0)
+// As warnings, because llama-server hides what backends say at lower levels, and whoever asked for RAMjet should see what it did.
+#define SAY(...) WARN(__VA_ARGS__)
+#define WARN(...) ggml_log_internal(GGML_LOG_LEVEL_WARN,__VA_ARGS__)
+#define FULL "RAMjet: GPU memory is full. Put less on the GPU (lower -ngl, or higher --n-cpu-moe for expert models), or leave the split to llama.cpp"
+#define OTHER "RAMjet: this llama.cpp (ggml %s) works differently inside than the ones this plugin was made for. Get a newer plugin, or run without RAMjet\n"
+#define CU(x) do{CUresult r_=(x);if(r_){const char* m_="";cuGetErrorString(r_,&m_);if(r_==CUDA_ERROR_OUT_OF_MEMORY)GGML_ABORT(FULL);GGML_ABORT("RAMjet: %s failed: %s",#x,m_);}}while(0)
 
 // Same layout as ggml-impl.h; only used to hand slices of a graph to the CUDA backend.
 struct ggml_hash_set{size_t size;u32* used;ggml_tensor** keys;};
@@ -24,10 +28,11 @@ static const int GROUP=8;                    // most input vectors per decoding 
 static const size_t STAGED=64u<<20;          // matrices up to this size are decoded whole for larger batches
 static const size_t STAGED_EXPERTS=640u<<20; // the same for whole stacks of experts
 static ggml_backend_dev_t inner;             // llama.cpp's CUDA0
-static CUdevice gpu;static int generation; // 75 Turing, 80 Ampere, 89 Ada
+static CUdevice gpu;
 static CUcontext ctx;static CUmodule module_;
 static CUfunction f_hist2,f_encode,f_restore,f_verify,f_upper,f_plane,f_dots[3][GROUP+1],f_group,f_needed,f_restore_needed,f_expert[2][3]; // last index or [0], [1], [2]: 0, 3 and 16 more mantissa bits than BF16
 static size_t largest_staged;                // bytes of the largest matrix that may need the scratch copy
+static bool found;                           // has any matrix been given to us?
 extern ggml_backend_buffer_type buft_;extern ggml_backend_device device_;extern ggml_backend_reg reg_;
 
 struct Weight{int n,rows,cols,experts,L,format,more;CUdeviceptr plain,raw,states,off,stream,lut,low;size_t bytes;char* pending;size_t received;};
@@ -44,7 +49,6 @@ static void start(){
     for(int m=0;m<3;m++)for(int t=1;t<=GROUP;t++){memcpy(name,names[m],m<2?8:9);name[4]='0'+t;CU(cuModuleGetFunction(f_dots[m]+t,module_,name));}
     const char* experts[2][3]={{"expert1_0","expert1_3","expert1_16"},{"expert8_0","expert8_3","expert8_16"}};
     CU(cuModuleGetFunction(&f_group,module_,"group"));CU(cuModuleGetFunction(&f_needed,module_,"needed"));CU(cuModuleGetFunction(&f_restore_needed,module_,"restore_needed"));for(int i=0;i<2;i++)for(int m=0;m<3;m++)CU(cuModuleGetFunction(&f_expert[i][m],module_,experts[i][m]));
-    int major,minor;CU(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,gpu));CU(cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,gpu));generation=major*10+minor;
 }
 static void use(){start();CU(cuCtxSetCurrent(ctx));}
 template<class... A> static void launch(CUfunction f,CUstream s,i64 threads,int block,A... a){
@@ -105,7 +109,7 @@ static int pair_tables(const u32* h,i64 n,u32* enc,u32* dec){
 // ---- compressed storage: reserve addresses for the full size, back only what the compressed data needs
 static CUdeviceptr take(Store* s,size_t bytes){
     size_t at=(s->used+255)&~(size_t)255;
-    if(at+bytes>s->reserved)GGML_ABORT("rans: compressed weights larger than the originals");
+    if(at+bytes>s->reserved)GGML_ABORT("RAMjet: compressed weights larger than the originals");
     while(at+bytes>s->mapped){
         CUmemAllocationProp p;memset(&p,0,sizeof p);p.type=CU_MEM_ALLOCATION_TYPE_PINNED;p.location.type=CU_MEM_LOCATION_TYPE_DEVICE;p.location.id=0;
         CUmemAccessDesc d;memset(&d,0,sizeof d);d.location=p.location;d.flags=CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
@@ -114,7 +118,7 @@ static CUdeviceptr take(Store* s,size_t bytes){
             CU(cuMemCreate(&c,CHUNK,&p,0));CU(cuMemMap(s->base+s->mapped,CHUNK,0,c,0));r=cuMemSetAccess(s->base+s->mapped,CHUNK,&d,1);
             if(!r||i==20)break;
             // The GPU is full. Windows then moves other data to normal memory, but the chunk it refused stays unusable: get another.
-            if(!i&&!s->full){s->full=true;ggml_log_internal(GGML_LOG_LEVEL_WARN,"rans: GPU memory is full, so Windows may move part of the model to normal memory, which is slow. Consider putting less on the GPU.\n");}
+            if(!i&&!s->full){s->full=true;WARN("RAMjet: GPU memory is full, so Windows may move part of the model to normal memory, which is slow. Consider putting less on the GPU.\n");}
             CU(cuMemUnmap(s->base+s->mapped,CHUNK));CU(cuMemRelease(c));Sleep(50);
         }
         if(r)GGML_ABORT(FULL);
@@ -145,9 +149,9 @@ static void compress(Store* s,Weight* w,const void* data){
     launch(f_encode,q,n/L,128,in,n,L,base,enc,counts,escapes,none,none,none,none,flag);
     int* off=(int*)malloc((size_t)warps*8);CU(cuMemcpyDtoH(off,counts,(size_t)warps*8));
     i64 length=0;for(int i=0;i<warps;i++){int c=off[i];off[i]=(int)((u32)length|(u32)off[warps+i]<<31);length+=c;}
-    if(length>0x7fffffff)GGML_ABORT("rans: matrix too large");
+    if(length>0x7fffffff)GGML_ABORT("RAMjet: matrix too large");
     // Not worth decoding for less than this saving, in percent: keep the matrix as it is.
-    const char* least=getenv("RANS_MIN_SAVING");int floor=least?atoi(least):3;
+    const char* least=getenv("RAMJET_MIN_SAVING");int floor=least?atoi(least):3;
     if((s->used-used+(size_t)n+2*(size_t)(n/L)+(size_t)warps*4+(size_t)length*2)*100>size*(100-floor)){
         s->used=used;w->low=0;w->more=0;w->plain=take(s,size);w->bytes=size;CU(cuMemcpyHtoD(w->plain,data,size));s->kept++;
     }else{
@@ -157,7 +161,7 @@ static void compress(Store* s,Weight* w,const void* data){
         launch(f_encode,q,n/L,128,in,n,L,base,enc,counts,escapes,w->off,w->stream,w->states,w->raw,flag);
         int bad=0;CU(cuMemsetD32(tmp,0,1));
         pieces([&](int at,int m){launch(f_verify,q,(i64)m*32,128,w->raw,w->states,w->off,w->stream,w->lut,w->low,w->more,piece,w->format,n,L,at,m,tmp);CU(cuCtxSynchronize());});
-        CU(cuMemcpyDtoH(&bad,tmp,4));if(bad)GGML_ABORT("rans: %d weights did not survive compression",bad);
+        CU(cuMemcpyDtoH(&bad,tmp,4));if(bad)GGML_ABORT("RAMjet: %d weights did not survive compression",bad);
         s->holds[w->more==16?2:w->more?1:0]++;if((size_t)n*2<=(w->experts==1?STAGED:STAGED_EXPERTS)&&size>largest_staged)largest_staged=size;
     }
     free(off);CU(cuMemFree(in));CU(cuMemFree(tmp));CU(cuMemFree(piece));s->plain+=size;s->weights_total+=n;
@@ -173,7 +177,7 @@ static void buffer_free(ggml_backend_buffer_t b){
 static void* buffer_base(ggml_backend_buffer_t b){return (void*)((Store*)b->context)->base;}
 static void buffer_set(ggml_backend_buffer_t b,ggml_tensor* t,const void* data,size_t offset,size_t size){
     Store* s=(Store*)b->context;Weight* w=weight(t);size_t all=ggml_nbytes(t);
-    if(w->bytes)GGML_ABORT("rans: %s was already compressed",t->name);
+    if(w->bytes)GGML_ABORT("RAMjet: %s was already compressed",t->name);
     if(size==all)compress(s,w,data);
     else{ // the loader may send a tensor in pieces
         if(!w->pending)w->pending=(char*)malloc(all);
@@ -183,7 +187,8 @@ static void buffer_set(ggml_backend_buffer_t b,ggml_tensor* t,const void* data,s
     }
     b->size=s->mapped;
     for(int i=0;i<s->count;i++)if(!s->weights[i].bytes)return;
-    SAY("rans: %d matrices compressed and checked: %d hold BF16 data, %d F16, %d FP32; %d kept as they were. %.0f MB -> %.0f MB (%.2f bits per weight)\n",s->count-s->kept,s->holds[0],s->holds[1],s->holds[2],s->kept,s->plain/1e6,s->used/1e6,8.0*s->used/s->weights_total);
+    SAY("RAMjet: %d matrices compressed and checked: %d hold BF16 data, %d F16, %d FP32; %d kept as they were. %.0f MB -> %.0f MB (%.2f bits per weight)\n",s->count-s->kept,s->holds[0],s->holds[1],s->holds[2],s->kept,s->plain/1e6,s->used/1e6,8.0*s->used/s->weights_total);
+    if(s->holds[1]>s->count/2)SAY("RAMjet: these weights have true F16 precision. If the model also fits on the GPU without RAMjet, it is usually 5 to 15%% faster without it\n");
 }
 static void buffer_get(ggml_backend_buffer_t b,const ggml_tensor* t,void* data,size_t offset,size_t size){
     (void)b;Weight* w=weight(t);use();CUdeviceptr out;if(w->plain){CU(cuMemcpyDtoH(data,w->plain+offset,size));return;}
@@ -228,7 +233,7 @@ static int find_and_peek(ggml_tensor** t,int n){
     }
     const char* m=getenv("LLAMA_ARG_MODEL");return m?peek(m,t,n):-1;
 }
-static const char* buft_name(ggml_backend_buffer_type_t){return "RANS0";}
+static const char* buft_name(ggml_backend_buffer_type_t){return "RAMjet";}
 static size_t buft_align(ggml_backend_buffer_type_t){return 256;}
 static size_t buft_size(ggml_backend_buffer_type_t,const ggml_tensor* t){return ggml_nbytes(t);}
 static bool staged_size(const ggml_tensor* t){return (size_t)ggml_nelements(t)*2<=(t->ne[2]==1?STAGED:STAGED_EXPERTS);}
@@ -244,7 +249,7 @@ static size_t buft_size_n(ggml_backend_buffer_type_t,ggml_tensor** t,int n){
 static ggml_backend_buffer_t buft_alloc(ggml_backend_buffer_type_t,size_t){return NULL;} // only whole lists of weights
 static ggml_backend_buffer_t buft_alloc_n(ggml_backend_buffer_type_t bt,ggml_tensor** t,int n){
     use();size_t total=0;for(int i=0;i<n;i++){if(!lane_words(t[i]))return NULL;total+=(ggml_nbytes(t[i])+255)&~(size_t)255;}
-    Store* s=(Store*)malloc(sizeof(Store));memset(s,0,sizeof *s);
+    Store* s=(Store*)malloc(sizeof(Store));memset(s,0,sizeof *s);found=true;
     s->reserved=(total+total/8+2*CHUNK-1)/CHUNK*CHUNK;CU(cuMemAddressReserve(&s->base,s->reserved,0,0,0));
     s->chunks=(CUmemGenericAllocationHandle*)malloc(s->reserved/CHUNK*sizeof(CUmemGenericAllocationHandle));
     s->weights=(Weight*)malloc(n*sizeof(Weight));memset(s->weights,0,n*sizeof(Weight));s->count=n;
@@ -271,21 +276,10 @@ struct Runner{ggml_backend_t in;Work* work;const ggml_tensor *grouped,*marked;CU
  uint64_t uid,uid_key,last,clock;Recording kept[RECORDINGS];};
 static Runner* runner(ggml_backend_t b){return (Runner*)b->context;}
 static bool ours(const ggml_tensor* t){return product(t)&&t->src[0]->buffer&&t->src[0]->buffer->buft==&buft_;}
-// The CUDA backend stops to read the expert ids for some products, which cannot be part of a recording. These are the
-// cases where it does not (b13043: ggml_cuda_mul_mat_id_needs_sync, ggml_cuda_should_use_mmf, ggml_cuda_should_use_mmq).
+// The CUDA backend may stop to read the expert ids of its own products, which cannot be part of a recording. When it does
+// differs between versions, so graphs in which it multiplies experts are never recorded.
 static bool staged_experts(const Weight* w,const ggml_tensor* t);
-static bool pauses(const ggml_tensor* t){
-    if(t->op!=GGML_OP_MUL_MAT_ID||(ours(t)&&!weight(t->src[0])->plain&&!staged_experts(weight(t->src[0]),t)))return false;
-    const ggml_tensor *w=t->src[0],*x=t->src[1];if(x->type!=GGML_TYPE_F32)return true;
-    switch(w->type){
-        case GGML_TYPE_F32:case GGML_TYPE_BF16:if(generation<80)return true; // fall through
-        case GGML_TYPE_F16:return w->ne[0]%(w->type==GGML_TYPE_F32?32:64)||w->ne[1]%32||x->ne[2]>(w->ne[1]>1024?128:512);
-        case GGML_TYPE_Q4_0:case GGML_TYPE_Q4_1:case GGML_TYPE_Q5_0:case GGML_TYPE_Q5_1:case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q2_K:case GGML_TYPE_Q3_K:case GGML_TYPE_Q4_K:case GGML_TYPE_Q5_K:case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ1_S:case GGML_TYPE_IQ2_XXS:case GGML_TYPE_IQ2_XS:case GGML_TYPE_IQ2_S:case GGML_TYPE_IQ3_XXS:case GGML_TYPE_IQ3_S:case GGML_TYPE_IQ4_XS:case GGML_TYPE_IQ4_NL:return false;
-        default:return true;
-    }
-}
+static bool pauses(const ggml_tensor* t){return t->op==GGML_OP_MUL_MAT_ID&&!(ours(t)&&!weight(t->src[0])->plain&&!staged_experts(weight(t->src[0]),t));}
 static void to_ours(Runner* r){ // our stream continues after everything queued on the CUDA backend's stream
     if(r->ours)return;
     ggml_backend_event_record(r->ev,r->in);CU(cuStreamWaitEvent(r->q,(CUevent)r->ev->context,0));r->ours=true;
@@ -340,7 +334,7 @@ static ggml_status multiply_experts(Runner* r,ggml_cgraph* g,ggml_tensor* t){
     const int most=(int)((1<<30)/per);
     for(int at=0;at<items;at+=most){
         const int now=items-at<most?items-at:most;
-        if(!grouped&&at)GGML_ABORT("rans: too many experts at once");
+        if(!grouped&&at)GGML_ABORT("RAMjet: too many experts at once");
         launch(f_expert[grouped][m],r->q,now*per,128,w->raw,w->states,w->off,w->stream,w->lut,w->low,w->n,w->L,w->cols,w->rows,work+(size_t)at*(GROUP+2)*4,now,stride,(CUdeviceptr)x->data,token,slot,across,slots,(CUdeviceptr)t->data);
     }
     return GGML_STATUS_SUCCESS;
@@ -383,8 +377,9 @@ static uint64_t fingerprint(const ggml_cgraph* g){
     return h?h:1;
 }
 static ggml_status b_compute(ggml_backend_t b,ggml_cgraph* g){
-    Runner* r=runner(b);use();static const bool replay=!getenv("RANS_NO_GRAPHS");
+    Runner* r=runner(b);use();static const bool replay=!getenv("RAMJET_NO_GRAPHS");
     bool any=false,pause=false;for(int i=0;i<g->n_nodes;i++){any|=ours(g->nodes[i]);pause|=pauses(g->nodes[i]);}
+    if(!found){found=true;SAY("RAMjet: nothing to compress: no BF16, F16 or FP32 matrices of this model are on the GPU. It runs as it would without RAMjet\n");}
     if(!any){ggml_backend_t in=r->in;return in->iface.graph_compute(in,g);} // nothing of ours: exactly as without us
     if(!replay||pause){r->ev=r->outside;ggml_status s=walk(r,g);to_inner(r);return s;}
     uint64_t key=g->uid&&g->uid==r->uid?r->uid_key:fingerprint(g);r->uid=g->uid;r->uid_key=key;r->clock++;
@@ -418,7 +413,7 @@ static void b_optimize(ggml_backend_t b,ggml_cgraph* g,ggml_backend_graph_optimi
     }
     ggml_backend_t in=runner(b)->in;if(in->iface.graph_optimize)in->iface.graph_optimize(in,g,p);
 }
-static const char* b_name(ggml_backend_t){return "RANS0";}
+static const char* b_name(ggml_backend_t){return "RAMjet";}
 static void b_free(ggml_backend_t b){
     Runner* r=runner(b);use();ggml_backend_synchronize(r->in);
     ggml_backend_buffer_free(r->scratch);
@@ -439,15 +434,15 @@ static void b_wait(ggml_backend_t b,ggml_backend_event_t e){IN->iface.event_wait
 static ggml_guid guid_={0x72,0x41,0x4e,0x53,0x1c,0x5e,0x4b,0x0d,0x9a,0x37,0x66,0x02,0xe1,0x8f,0x20,0x26};
 
 // ---- device: CUDA0 with one more buffer type
-static const char* d_name(ggml_backend_dev_t){return "RANS0";}
+static const char* d_name(ggml_backend_dev_t){return "RAMjet";}
 static const char* d_about(ggml_backend_dev_t){return ggml_backend_dev_description(inner);}
 static void d_memory(ggml_backend_dev_t,size_t* f,size_t* t){ggml_backend_dev_memory(inner,f,t);}
 static enum ggml_backend_dev_type d_type(ggml_backend_dev_t){return ggml_backend_dev_type(inner);}
-static void d_props(ggml_backend_dev_t,ggml_backend_dev_props* p){ggml_backend_dev_get_props(inner,p);p->name="RANS0";}
+static void d_props(ggml_backend_dev_t,ggml_backend_dev_props* p){ggml_backend_dev_get_props(inner,p);p->name="RAMjet";}
 static ggml_backend_t d_init(ggml_backend_dev_t,const char* params){
     use();ggml_backend_t in=ggml_backend_dev_init(inner,params);if(!in)return NULL;
     Runner* r=(Runner*)malloc(sizeof(Runner));memset(r,0,sizeof *r);r->in=in;CU(cuStreamCreate(&r->q,0));r->ev=r->outside=ggml_backend_event_new(inner);r->inside=ggml_backend_event_new(inner);
-    r->scratch=ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(inner),largest_staged?largest_staged:256);if(!r->scratch)GGML_ABORT("rans: no memory for %zu bytes of scratch space",largest_staged);
+    r->scratch=ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(inner),largest_staged?largest_staged:256);if(!r->scratch)GGML_ABORT("RAMjet: no memory for %zu bytes of scratch space",largest_staged);
     ggml_backend_t b=(ggml_backend_t)malloc(sizeof(ggml_backend));memset(b,0,sizeof *b);b->guid=&guid_;b->device=&device_;b->context=r;
     const ggml_backend_i& i=in->iface;ggml_backend_i& o=b->iface;o.get_name=b_name;o.free=b_free;
     if(i.set_tensor_async)o.set_tensor_async=b_set;
@@ -458,7 +453,9 @@ static ggml_backend_t d_init(ggml_backend_dev_t,const char* params){
     if(i.synchronize)o.synchronize=b_sync;
     if(i.event_record)o.event_record=b_record;
     if(i.event_wait)o.event_wait=b_wait;
-    o.graph_compute=b_compute;o.graph_optimize=b_optimize;return b;
+    o.graph_compute=b_compute;o.graph_optimize=b_optimize;
+    if(ggml_backend_get_device(b)!=&device_||ggml_backend_get_device(in)!=in->device)GGML_ABORT(OTHER,ggml_version());
+    return b;
 }
 static ggml_backend_buffer_type_t d_buft(ggml_backend_dev_t){return ggml_backend_dev_buffer_type(inner);}
 static ggml_backend_buffer_type_t d_host(ggml_backend_dev_t){return ggml_backend_dev_host_buffer_type(inner);}
@@ -469,7 +466,7 @@ static bool d_op(ggml_backend_dev_t,const ggml_tensor* t){
     }
     // While choosing where a weight goes, llama.cpp tries each buffer type with an empty buffer, the default one
     // first. Declining it there for matrices we can compress makes it pick ours.
-    if(product(t)&&t->src[0]->buffer&&t->src[0]->buffer->size==0&&!t->src[0]->data&&can_multiply(t)&&!getenv("RANS_OFF"))return false;
+    if(product(t)&&t->src[0]->buffer&&t->src[0]->buffer->size==0&&!t->src[0]->data&&can_multiply(t)&&!getenv("RAMJET_OFF"))return false;
     return ggml_backend_dev_supports_op(inner,t);
 }
 static bool d_supports(ggml_backend_dev_t,ggml_backend_buffer_type_t b){return b==&buft_||ggml_backend_dev_supports_buft(inner,b);}
@@ -480,7 +477,7 @@ static void d_event_sync(ggml_backend_dev_t,ggml_backend_event_t e){ggml_backend
 ggml_backend_device device_={{d_name,d_about,d_memory,d_type,d_props,d_init,d_buft,d_host,NULL,d_op,d_supports,d_offload,d_event,d_event_free,d_event_sync},&reg_,NULL};
 
 static ggml_backend_buffer_type_t* extra(ggml_backend_dev_t){static ggml_backend_buffer_type_t list[]={&buft_,NULL};return list;}
-static const char* r_name(ggml_backend_reg_t){return "RANS";}
+static const char* r_name(ggml_backend_reg_t){return "RAMjet";}
 static size_t r_count(ggml_backend_reg_t){return inner?1:0;}
 static ggml_backend_dev_t r_device(ggml_backend_reg_t,size_t){return &device_;}
 static void* r_proc(ggml_backend_reg_t,const char* name){
@@ -488,4 +485,42 @@ static void* r_proc(ggml_backend_reg_t,const char* name){
     return ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(inner),name);
 }
 ggml_backend_reg reg_={GGML_BACKEND_API_VERSION,{r_name,r_count,r_device,r_proc},NULL};
+
+// ---- being loaded
+// The plugin reads structures that llama.cpp keeps to itself and may change. Compare them with what its functions say.
+static bool fits(){
+    if(ggml_tensor_overhead()!=32+sizeof(ggml_tensor)||strcmp(ggml_op_name(GGML_OP_MUL_MAT),"MUL_MAT")||strcmp(ggml_op_name(GGML_OP_MUL_MAT_ID),"MUL_MAT_ID"))return false;
+    ggml_init_params p={ggml_tensor_overhead()*8+ggml_graph_overhead(),NULL,true};ggml_context* c=ggml_init(p);if(!c)return false;
+    ggml_tensor *w=ggml_new_tensor_3d(c,GGML_TYPE_BF16,256,64,2),*x=ggml_new_tensor_3d(c,GGML_TYPE_F32,256,1,3),*ids=ggml_new_tensor_2d(c,GGML_TYPE_I32,1,3);
+    ggml_tensor *m=ggml_mul_mat_id(c,w,x,ids),*v=ggml_view_1d(c,x,8,0);ggml_set_name(w,"rans");
+    ggml_cgraph* g=ggml_new_graph(c);ggml_build_forward_expand(g,m);
+    bool ok=w->type==GGML_TYPE_BF16&&w->ne[0]==256&&w->ne[1]==64&&w->ne[2]==2&&w->ne[3]==1&&w->nb[1]==512&&!strcmp(w->name,"rans")
+        &&m->op==GGML_OP_MUL_MAT_ID&&m->src[0]==w&&m->src[1]==x&&m->src[2]==ids&&!m->src[3]&&(m->flags&GGML_TENSOR_FLAG_COMPUTE)&&v->view_src==x
+        &&g->n_nodes==1&&g->size==ggml_graph_size(g)&&g->nodes==ggml_graph_nodes(g)&&(char*)g->nodes==(char*)(g+1)&&g->nodes[0]==m;
+    ggml_free(c);
+    ok=ok&&ggml_backend_buft_get_device(&buft_)==&device_&&ggml_backend_dev_backend_reg(&device_)==&reg_&&ggml_backend_dev_backend_reg(inner)==inner->reg;
+    if(!ok)return false;
+    ggml_backend_buffer_i none;memset(&none,0,sizeof none);ggml_backend_buffer_t b=ggml_backend_buffer_init(&buft_,none,NULL,12345);
+    ok=b->buft==ggml_backend_buffer_get_type(b)&&b->size==ggml_backend_buffer_get_size(b)&&b->size==12345;ggml_backend_buffer_free(b);return ok;
+}
+template<class C> static bool between(C c){return !c||c==' '||c=='\t'||c=='"'||c==','||c=='/'||c=='=';}
+template<class C> static bool contains(const C* s,const char* word){ // as a word of its own, in small letters or capitals
+    bool start=true;
+    for(;*s;start=between(*s++)){
+        int i=0;while(start&&word[i]&&(s[i]==word[i]||(s[i]>='A'&&s[i]<='Z'&&s[i]+32==word[i])))i++;
+        if(!word[i]&&between(s[i]))return true;
+    }
+    return false;
+}
+// llama.cpp loads what this rates above 0. Unless RAMjet is asked for, stay away, so nothing changes for normal use.
+extern "C" __declspec(dllexport) int ggml_backend_score(void){
+    const char* e=getenv("LLAMA_ARG_DEVICE");const wchar_t* line=GetCommandLineW();
+    if(!contains(line,"ramjet")&&!contains(line,"--list-devices")&&!(e&&contains(e,"ramjet"))&&!getenv("GGML_BACKEND_PATH"))return 0;
+    if(ggml_backend_dev_by_name("RAMjet"))return 0; // found both by its file name and through GGML_BACKEND_PATH
+    inner=ggml_backend_dev_by_name("CUDA0");if(!inner){WARN("RAMjet: RAMjet needs llama.cpp's CUDA backend and an NVIDIA GPU\n");return 0;}
+    if(!fits()){WARN(OTHER,ggml_version());return 0;}
+    int major=0,minor=0;if(cuInit(0)||cuDeviceGet(&gpu,0)||cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,gpu)||cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,gpu))return 0;
+    if(major*10+minor<75){WARN("RAMjet: RAMjet needs a GTX 16, RTX 20 or newer GPU\n");return 0;}
+    return 1;
+}
 extern "C" __declspec(dllexport) ggml_backend_reg_t ggml_backend_init(void){inner=ggml_backend_dev_by_name("CUDA0");return inner?&reg_:NULL;}

@@ -1,4 +1,4 @@
-"""Same prompts through normal llama.cpp (CUDA0) and the plugin (RANS0): text, speed and GPU memory.
+"""Same prompts through normal llama.cpp (CUDA0) and the plugin (RAMjet): text, speed and GPU memory.
 python compare.py LLAMA_BIN MODEL.gguf [TOKENS] [llama-server arguments, e.g. -ngl 99]"""
 import subprocess,sys,os,time,json,urllib.request
 from pathlib import Path
@@ -22,6 +22,6 @@ def serve(device):
     finally:p.kill();p.wait()
     print('%s: loaded in %.0f s, GPU memory %s, %s tokens/s, %d-token prompt at %.0f tokens/s'%(device,load,used,' '.join('%.1f'%o['timings']['predicted_per_second'] for o in out),out[-1]['timings']['prompt_n'],out[-1]['timings']['prompt_per_second']))
     for l in open(log,errors='ignore'):
-        if 'layers to GPU' in l or 'rans:' in l:print('   ',l.split(' I ')[-1].strip())
+        if 'layers to GPU' in l or 'RAMjet:' in l:print('   ',l.split(' I ')[-1].strip())
     return [o['content'] for o in out]
-a,b=serve('CUDA0'),serve('RANS0');print('same text:',[x==y for x,y in zip(a,b)])
+a,b=serve('CUDA0'),serve('RAMjet');print('same text:',[x==y for x,y in zip(a,b)])

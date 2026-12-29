@@ -1,0 +1,39 @@
+RAMjet for llama.cpp
+====================
+
+A plugin that keeps BF16, F16 and FP32 models compressed in GPU memory while they run, about a third smaller for BF16
+data. The weights are exactly the ones in your file. No conversion: any .gguf works as it is.
+
+INSTALL
+  1. Unpack the whole zip.
+  2. Double-click install.cmd. It looks for llama.cpp on your computer, shows what it found and asks before it adds
+     anything. Then it runs a tiny test model with and without the plugin, and takes the plugin out again if anything
+     is wrong.
+
+  For one folder only, drop that folder on install.cmd.
+
+USE
+  Add --device RAMjet when you start llama.cpp:
+
+      llama-server -m your-model.gguf --device RAMjet
+
+  -dev RAMjet is the short form. In programs that start llama.cpp for you, add the same to their extra arguments, or set
+  the environment variable LLAMA_ARG_DEVICE to RAMjet. Without it, llama.cpp does not load the plugin and runs exactly
+  as before.
+
+  A line starting with "RAMjet:" tells what the plugin did with your model.
+
+WHEN IT HELPS
+  - BF16 models, and F16 or FP32 files made from BF16 ones (most of them): about a third smaller, usually faster.
+  - F16 files with true F16 precision: about 14% smaller, but 5 to 15% slower if the model fits on the GPU anyway.
+  - Quantized models (Q4_K_M, Q8_0 and so on): no change.
+  - It helps most when a model does not fit on your GPU without it.
+
+NEEDS
+  - Windows, 64 bit, with an NVIDIA GTX 16, RTX 20 or newer. Tested only on an RTX 4070 so far.
+  - A CUDA build of llama.cpp. Tested with b13043, b13095 and b13792.
+  - One GPU. LoRA adapters are not supported.
+
+REMOVE
+  Double-click uninstall.cmd, or delete ggml-metal-ramjet.dll from the llama.cpp folder. That one file is all that was
+  added. After updating llama.cpp to a new folder, run install.cmd again.
