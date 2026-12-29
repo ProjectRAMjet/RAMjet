@@ -37,3 +37,7 @@ NEEDS
 REMOVE
   Double-click uninstall.cmd, or delete ggml-metal-ramjet.dll from the llama.cpp folder. That one file is all that was
   added. After updating llama.cpp to a new folder, run install.cmd again.
+
+LICENSE
+  Free for personal and other noncommercial use and for small businesses. Larger companies need a paid license.
+  LICENSE.txt has the terms (Big Time Public License 2.0.2), NOTICE.txt the address to write to.

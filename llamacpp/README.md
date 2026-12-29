@@ -77,3 +77,8 @@ Not done yet: Linux, FP8 and 4-bit data inside BF16 files, FP8 files, more than 
 rows do not split evenly (all experts of gpt-oss, some of Gemma 4), expert stacks of more than 2^31 weights
 (DeepSeek-V3). Such matrices stay uncompressed, and models that need more than one GPU or LoRA should be run without the
 plugin.
+
+## License
+
+Big Time Public License 2.0.2 (`../LICENSE.md`): free for noncommercial use and small businesses, paid for larger
+companies. `../NOTICE.txt` has the address for requests and llama.cpp's own license.

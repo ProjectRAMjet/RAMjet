@@ -1,0 +1,40 @@
+Required Notice: Copyright 2026 Reagan Seidel (projectramjet@proton.me)
+
+RAMjet is licensed under the Big Time Public License 2.0.2, which comes with it and is also at
+https://bigtimelicense.com/versions/2.0.2. In short, with the license itself deciding:
+
+- Free for any noncommercial purpose, which includes personal use, schools, charities and public research.
+- Free for small businesses, as the license defines them.
+- Larger companies need a paid license. To ask for one, write to:
+
+      projectramjet@proton.me
+
+Whoever passes RAMjet on, changed or not, must pass on the license or its address and the "Required Notice" line above.
+
+
+Other people's work
+-------------------
+The RAMjet plugin is built with header files of llama.cpp (https://github.com/ggml-org/llama.cpp), which come under this
+license:
+
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
