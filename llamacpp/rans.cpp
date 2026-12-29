@@ -1,7 +1,7 @@
 // RAMjet, a llama.cpp backend plugin: keeps BF16, F16 and FP32 weights rANS-compressed in GPU memory and multiplies straight from them.
 // Everything else goes to llama.cpp's own CUDA backend, which this device wraps.
-// Turn on with --device RAMjet. llama.cpp finds this DLL by itself when it lies next to it as ggml-metal-ramjet.dll, or
-// anywhere through GGML_BACKEND_PATH. Built against ggml backend API 3 (b13043).
+// Turn on with --device RAMjet. llama.cpp finds this library by itself when it lies next to it as ggml-metal-ramjet.dll
+// or libggml-metal-ramjet.so, or anywhere through GGML_BACKEND_PATH. Built against ggml backend API 3 (b13043).
 #include "ggml-backend-impl.h"
 #include <cuda.h>
 #include <stdlib.h>
@@ -10,11 +10,22 @@
 #include "gguf.h"
 #include "ptx.h"
 typedef unsigned int u32;typedef long long i64;
-extern "C" { int _fltused=0x9875; GGML_API void ggml_log_internal(enum ggml_log_level level,const char* format,...);
- long _InterlockedExchange(volatile long* at,long value);
+extern "C" { GGML_API void ggml_log_internal(enum ggml_log_level level,const char* format,...); }
+#ifdef _WIN32
+extern "C" { int _fltused=0x9875;long _InterlockedExchange(volatile long* at,long value);
  __declspec(dllimport) void __stdcall Sleep(u32 ms);__declspec(dllimport) const wchar_t* __stdcall GetCommandLineW();
  __declspec(dllimport) int __stdcall WideCharToMultiByte(u32 page,u32 flags,const wchar_t* w,int nw,char* c,int nc,const char*,int*); }
 #pragma intrinsic(_InterlockedExchange)
+#define EXPORT extern "C" __declspec(dllexport)
+#define seek _fseeki64
+#else
+#include <stdio.h>
+#include <unistd.h>
+static long _InterlockedExchange(volatile long* at,long value){return __atomic_exchange_n(at,value,__ATOMIC_SEQ_CST);}
+static void Sleep(u32 ms){usleep(ms*1000);}
+#define EXPORT extern "C" __attribute__((visibility("default")))
+#define seek fseeko
+#endif
 // As warnings, because llama-server hides what backends say at lower levels, and whoever asked for RAMjet should see what it did.
 #define SAY(...) WARN(__VA_ARGS__)
 #define WARN(...) ggml_log_internal(GGML_LOG_LEVEL_WARN,__VA_ARGS__)
@@ -24,7 +35,7 @@ extern "C" { int _fltused=0x9875; GGML_API void ggml_log_internal(enum ggml_log_
 
 // Same layout as ggml-impl.h; only used to hand slices of a graph to the CUDA backend.
 struct ggml_hash_set{size_t size;u32* used;ggml_tensor** keys;};
-struct ggml_cgraph{int size,n_nodes,n_leafs;ggml_tensor **nodes,**grads,**grad_accs,**leafs;int32_t* use_counts;ggml_hash_set visited_hash_set;enum ggml_cgraph_eval_order order;uint64_t uid;};
+struct ggml_cgraph{int size,n_nodes,n_leafs;ggml_tensor **nodes,**grads,**grad_accs,**leafs;int32_t* use_counts;ggml_hash_set visited_hash_set;int order;uint64_t uid;};
 
 static const int GROUP=8;                    // most input vectors per decoding pass
 static const size_t STAGED=64u<<20;          // matrices up to this size are decoded whole for larger batches
@@ -122,8 +133,8 @@ static CUdeviceptr take(Store* s,size_t bytes){
         for(int i=0;;i++){
             CU(cuMemCreate(&c,CHUNK,&p,0));CU(cuMemMap(s->base+s->mapped,CHUNK,0,c,0));r=cuMemSetAccess(s->base+s->mapped,CHUNK,&d,1);
             if(!r||i==20)break;
-            // The GPU is full. Windows then moves other data to normal memory, but the chunk it refused stays unusable: get another.
-            if(!i&&!s->full){s->full=true;WARN("RAMjet: GPU memory is full, so Windows may move part of the model to normal memory, which is slow. Consider putting less on the GPU.\n");}
+            // The GPU is full. Windows (also below WSL) then moves other data to normal memory, but the chunk it refused stays unusable: get another.
+            if(!i&&!s->full){s->full=true;WARN("RAMjet: GPU memory is full, so part of the model may end up in normal memory, which is slow. Consider putting less on the GPU.\n");}
             CU(cuMemUnmap(s->base+s->mapped,CHUNK));CU(cuMemRelease(c));Sleep(50);
         }
         if(r)GGML_ABORT(FULL);
@@ -218,7 +229,7 @@ static int peek(const char* path,ggml_tensor** t,int n){
     for(int i=0;g&&i<n;i+=n/16+1){
         int format=format_of(t[i]),width=format==2?4:2;i64 k=format>0?gguf_find_tensor(g,t[i]->name):-1;size_t size=ggml_nbytes(t[i]);
         if(k<0||gguf_get_tensor_type(g,k)!=t[i]->type||gguf_get_tensor_size(g,k)!=size||size<sizeof v*2)continue;
-        if(_fseeki64(f,(i64)(gguf_get_data_offset(g)+gguf_get_tensor_offset(g,k)+size/8*4),0))continue;
+        if(seek(f,(i64)(gguf_get_data_offset(g)+gguf_get_tensor_offset(g,k)+size/8*4),0))continue;
         size_t got=fread(v,1,sizeof v,f)/width;if(!got)continue;
         int most=0;for(size_t j=0;j<got&&most<16;j++){int b=more_bits(format==2?v[j]:((unsigned short*)v)[j],format);if(b>most)most=b;}
         seen++;sum+=most;
@@ -226,17 +237,33 @@ static int peek(const char* path,ggml_tensor** t,int n){
     if(g)gguf_free(g);
     fclose(f);return seen?100*sum/seen:-1;
 }
+static char words[98304];
+// Puts the arguments of this program into words, one after the other, each ended by a 0. Returns their length together.
+static int arguments(){
+    int to=0;
+#ifdef _WIN32
+    int len=WideCharToMultiByte(65001,0,GetCommandLineW(),-1,words,sizeof words,NULL,NULL);
+    for(int i=0;i<len-1;){
+        while(words[i]==' '||words[i]=='\t')i++;
+        bool quoted=false; // quotes are dropped by moving the rest of the word down
+        for(;i<len-1&&(quoted||(words[i]!=' '&&words[i]!='\t'));i++)if(words[i]=='"')quoted=!quoted;else words[to++]=words[i];
+        if(i<len)i++;
+        words[to++]=0;
+    }
+#else
+    FILE* f=fopen("/proc/self/cmdline","rb");if(!f)return 0;
+    to=(int)fread(words,1,sizeof words-1,f);fclose(f);if(to&&words[to-1])words[to++]=0;
+#endif
+    return to;
+}
 // The backend interface does not name the file, so look for these matrices in every .gguf on the command line, then in
 // LLAMA_ARG_MODEL. If several files have them, expect the one that needs most.
 static int find_and_peek(ggml_tensor** t,int n){
-    static char line[65536];int len=WideCharToMultiByte(65001,0,GetCommandLineW(),-1,line,sizeof line,NULL,NULL),most=-1;
-    for(int i=0;i<len-1;){
-        while(line[i]==' '||line[i]=='\t')i++;
-        bool quoted=false;int from=i,to=i; // quotes are dropped by moving the rest of the word down
-        for(;i<len-1&&(quoted||(line[i]!=' '&&line[i]!='\t'));i++)if(line[i]=='"')quoted=!quoted;else line[to++]=line[i];
-        if(i<len)i++;
-        line[to]=0;
-        if(to-from>5&&!strcmp(line+to-5,".gguf")){int more=peek(line+from,t,n);if(more>most)most=more;}
+    int most=-1;
+    for(int i=0,end=arguments();i<end;){
+        int len=(int)strlen(words+i);
+        if(len>5&&!strcmp(words+i+len-5,".gguf")){int more=peek(words+i,t,n);if(more>most)most=more;}
+        i+=len+1;
     }
     const char* m=getenv("LLAMA_ARG_MODEL");return most<0&&m?peek(m,t,n):most;
 }
@@ -516,19 +543,26 @@ static bool fits(){
     ggml_backend_buffer_i none;memset(&none,0,sizeof none);ggml_backend_buffer_t b=ggml_backend_buffer_init(&buft_,none,NULL,12345);
     ok=b->buft==ggml_backend_buffer_get_type(b)&&b->size==ggml_backend_buffer_get_size(b)&&b->size==12345;ggml_backend_buffer_free(b);return ok;
 }
-template<class C> static bool between(C c){return !c||c==' '||c=='\t'||c=='"'||c==','||c=='/'||c=='=';}
-template<class C> static bool contains(const C* s,const char* word){ // as a word of its own, in small letters or capitals
-    bool start=true;
+// Is the word in s as a word of its own, in small letters or capitals? Device lists use , and = and, in llama-bench, also /.
+static bool contains(const char* s,const char* word,bool slash=true){
+    auto between=[&](char c){return !c||c==','||c=='='||(slash&&c=='/');};bool start=true;
     for(;*s;start=between(*s++)){
         int i=0;while(start&&word[i]&&(s[i]==word[i]||(s[i]>='A'&&s[i]<='Z'&&s[i]+32==word[i])))i++;
         if(!word[i]&&between(s[i]))return true;
     }
     return false;
 }
+static bool asked(){
+    const char *e=getenv("LLAMA_ARG_DEVICE"),*before="";if((e&&contains(e,"ramjet"))||getenv("GGML_BACKEND_PATH"))return true;
+    for(int i=0,end=arguments();i<end;i+=(int)strlen(words+i)+1){ // a / may also be part of a folder's name, except after -dev and the like
+        if(i&&(contains(words+i,"ramjet",!strncmp(before,"-dev",4)||!strncmp(before,"--dev",5))||!strcmp(words+i,"--list-devices")))return true;
+        before=words+i;
+    }
+    return false;
+}
 // llama.cpp loads what this rates above 0. Unless RAMjet is asked for, stay away, so nothing changes for normal use.
-extern "C" __declspec(dllexport) int ggml_backend_score(void){
-    const char* e=getenv("LLAMA_ARG_DEVICE");const wchar_t* line=GetCommandLineW();
-    if(!contains(line,"ramjet")&&!contains(line,"--list-devices")&&!(e&&contains(e,"ramjet"))&&!getenv("GGML_BACKEND_PATH"))return 0;
+EXPORT int ggml_backend_score(void){
+    if(!asked())return 0;
     if(ggml_backend_dev_by_name("RAMjet"))return 0; // found both by its file name and through GGML_BACKEND_PATH
     inner=ggml_backend_dev_by_name("CUDA0");if(!inner){WARN("RAMjet: RAMjet needs llama.cpp's CUDA backend and an NVIDIA GPU\n");return 0;}
     if(!fits()){WARN(OTHER,ggml_version());return 0;}
@@ -536,4 +570,4 @@ extern "C" __declspec(dllexport) int ggml_backend_score(void){
     if(major*10+minor<75){WARN("RAMjet: RAMjet needs a GTX 16, RTX 20 or newer GPU\n");return 0;}
     return 1;
 }
-extern "C" __declspec(dllexport) ggml_backend_reg_t ggml_backend_init(void){inner=ggml_backend_dev_by_name("CUDA0");return inner?&reg_:NULL;}
+EXPORT ggml_backend_reg_t ggml_backend_init(void){inner=ggml_backend_dev_by_name("CUDA0");return inner?&reg_:NULL;}

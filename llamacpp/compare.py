@@ -2,14 +2,14 @@
 python compare.py LLAMA_BIN MODEL.gguf [TOKENS] [llama-server arguments, e.g. -ngl 99]"""
 import subprocess,sys,os,time,json,urllib.request
 from pathlib import Path
-here=Path(__file__).resolve().parent;binary,model=Path(sys.argv[1]),sys.argv[2];n=int(sys.argv[3]) if len(sys.argv)>3 else 96;PORT=8431
+here=Path(__file__).resolve().parent;binary,model=Path(sys.argv[1]),sys.argv[2];n=int(sys.argv[3]) if len(sys.argv)>3 else 96;PORT=8431;windows=os.name=='nt'
 PROMPTS=['The history of the Roman Empire begins','def quicksort(items):\n','Explain in simple terms how a refrigerator keeps food cold.\n',(here.parent/'RESEARCH.md').read_text(encoding='utf-8')[:6000]]
 def ask(path,body=None):
     q=urllib.request.Request('http://127.0.0.1:%d%s'%(PORT,path),json.dumps(body).encode() if body else None,{'Content-Type':'application/json'})
     return json.load(urllib.request.urlopen(q,timeout=120))
 def serve(device):
     log=here/'build'/('%s.log'%device)
-    with open(log,'w') as f:p=subprocess.Popen([str(binary/'llama-server.exe'),'-m',model,'--device',device,'--host','127.0.0.1','--port',str(PORT),'-c','4096','-np','1','--no-webui','-lv','4',*sys.argv[4:]],stdout=f,stderr=subprocess.STDOUT,env={**os.environ,'GGML_BACKEND_PATH':str(here/'build'/'rans.dll')})
+    with open(log,'w') as f:p=subprocess.Popen([str(binary/('llama-server.exe' if windows else 'llama-server')),'-m',model,'--device',device,'--host','127.0.0.1','--port',str(PORT),'-c','4096','-np','1','--no-webui','-lv','4',*sys.argv[4:]],stdout=f,stderr=subprocess.STDOUT,env={**os.environ,'GGML_BACKEND_PATH':str(here/'build'/('rans.dll' if windows else 'librans.so'))})
     try:
         start=time.time()
         while 1:

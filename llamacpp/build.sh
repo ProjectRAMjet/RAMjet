@@ -10,7 +10,7 @@ V=$(cygpath -m "$V"); C=$(cygpath -m "$C"); B="$V/bin/Hostx64/x64"
 "${PYTHON:-python}" -W ignore kernels.py ../codec.cu rans.cu build/ptx.h
 export MSYS_NO_PATHCONV=1
 def(){ name=$1; shift; printf '%s\n' "LIBRARY $name.dll" EXPORTS "$@" > build/$name.def; "$B/lib.exe" -nologo -machine:x64 -def:build/$name.def -out:build/$name.lib > /dev/null; }
-def ucrtbase malloc free getenv atoi log log1p rint strcmp fread fclose _fseeki64
+def ucrtbase malloc free getenv atoi log log1p rint strcmp strncmp strlen fread fclose _fseeki64
 def vcruntime140 memcpy memset
 def kernel32 InitOnceExecuteOnce GetProcAddress LoadLibraryExA GetCommandLineW Sleep WideCharToMultiByte
 for d in ggml ggml-base; do def $d $("$B/dumpbin.exe" -nologo -exports "$BIN/$d.dll" | awk '$1 ~ /^[0-9]+$/ && $4!="" {print $4}'); done
