@@ -97,6 +97,19 @@ F16 made from BF16 weights: 10.54 of 16 bits. BF16 with only the exponents coded
 ESTIMATE for types without a coder: rANS at the 246 G weights/s of FP8. Q4_K then came out at 243-244. By that, Q6_K would take
 17% longer than in llama.cpp and IQ4_XS 76% longer; Q8_0 about even.
 
+== Kimi K3 (2.8 trillion parameters, 1561 GB), size only, 28 December 2026. Official repository moonshotai/Kimi-K3 at 0352df43.
+299 MB read: 36 expert matrices (396 million weights) of layers 1, 24, 47 and 71, and 1024 rows each of 6 BF16 matrices of
+layers 1 and 47. Experts are stored as MXFP4: a 4-bit number per weight and an 8-bit exponent for every 32 weights, 4.250 bits.
+Bits per weight, experts       numbers   exponents   together
+  entropy                      3.754     0.025       3.779 (-11.1%; -10.6 to -11.4% by layer and matrix)
+  entropy, using context       3.701     0.020       3.721 (-12.4%)
+  our coder for the numbers    3.932     0.025       3.957 (-6.9%)   the exponents are counted at their entropy, not coded
+BF16 matrices: entropy 10.54 to 10.80, our coder 10.81 (-32.5%). Every matrix came back bit for bit from our coder.
+Whole model, extrapolated from these few matrices: entropy -197 GB (-12.6%), our coder -137 GB (-8.8%), only the block
+exponents -77 GB (-4.9%). Speed was not measured; Q4_K above suggests that decoding the 4-bit numbers would be slower than
+reading them. For the download alone, plain zlib without matching saves more, about 173 GB (-11%): numbers -5.6%, exponents
+-84%, BF16 -21.5%. Our coder gives up some size so that a GPU can start decoding at any row.
+
 == BF16 kernel, MEASURED: next literals loaded one group ahead, exponents in place in the table, first refill words loaded early
 core 1605 memory 8001 MHz, whole layers 3,12,20,30:
   native               0.8263 ms per layer (0.8256-0.8270, 236 samples) +27.8%
@@ -139,7 +152,7 @@ context 2048  graph GPU 26.00 ms per token, 38.5 tok/s | eager 30.58 ms | core 1
 plain
 context  128  graph GPU 20.64 ms per token, 48.4 tok/s | eager 32.97 ms | core 1605-1605, memory 8001-8001 MHz | tokens [279, 4024, 2038, 13, 576, 2038, 374, 304] all b8635c5eb5c7
 context 2048  graph GPU 26.01 ms per token, 38.4 tok/s | eager 29.89 ms | core 1605-1605, memory 8001-8001 MHz | tokens [23, 16, 24, 17, 760, 220, 19, 15] all 8f72b2cd3a30
-The prompt is README.md repeated, so token digests change whenever README.md does. Compare runs with the same README.
+The prompt is RESEARCH.md repeated, so token digests change whenever RESEARCH.md does. Compare runs with the same text. (It was called README.md until 28 December 2026.)
 On the same 2048-token prompt all 576 matrix calls of prefill and two steps gave identical bits in both kernels.
 
 == Where the time went before, us per layer: 451 as used, 410 with five layers in one launch, 410 decoding only from L2 cache.

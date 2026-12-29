@@ -3,7 +3,7 @@ python compare.py LLAMA_BIN MODEL.gguf [TOKENS] [llama-server arguments, e.g. -n
 import subprocess,sys,os,time,json,urllib.request
 from pathlib import Path
 here=Path(__file__).resolve().parent;binary,model=Path(sys.argv[1]),sys.argv[2];n=int(sys.argv[3]) if len(sys.argv)>3 else 96;PORT=8431
-PROMPTS=['The history of the Roman Empire begins','def quicksort(items):\n','Explain in simple terms how a refrigerator keeps food cold.\n',(here.parent/'README.md').read_text(encoding='utf-8')[:6000]]
+PROMPTS=['The history of the Roman Empire begins','def quicksort(items):\n','Explain in simple terms how a refrigerator keeps food cold.\n',(here.parent/'RESEARCH.md').read_text(encoding='utf-8')[:6000]]
 def ask(path,body=None):
     q=urllib.request.Request('http://127.0.0.1:%d%s'%(PORT,path),json.dumps(body).encode() if body else None,{'Content-Type':'application/json'})
     return json.load(urllib.request.urlopen(q,timeout=120))

@@ -45,7 +45,7 @@ for K in (3,4,5): # the shortcut against PyTorch's FP8 and the codec's own round
 K=None
 with t.cuda.stream(t.cuda.Stream()),t.inference_mode():
     m=load(started/sys.argv[1])[0];tok=AutoTokenizer.from_pretrained(root,local_files_only=True)
-    topics=tp.topics;text='\n\n'.join(topics[k] for k in sorted(topics)[::9]);prose=Path('README.md').read_text(encoding='utf-8',errors='replace')
+    topics=tp.topics;text='\n\n'.join(topics[k] for k in sorted(topics)[::9]);prose=Path('RESEARCH.md').read_text(encoding='utf-8',errors='replace')
     a=tok(text).input_ids[:512*8];b=tok(prose).input_ids[:512*8];ids=t.tensor(a+b,device='cuda');ids=ids[:len(ids)//512*512].view(-1,512);print('tokens',ids.numel(),'load %.0fs'%(time.time()-T0),flush=True)
     def logp():
         return [m(r[None],use_cache=False).logits[0].float().log_softmax(-1).cpu() for r in ids]

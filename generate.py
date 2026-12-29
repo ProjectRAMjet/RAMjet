@@ -67,9 +67,9 @@ class Generator:
         b.record();issue=time.perf_counter()-s;b.synchronize();wall=time.perf_counter()-s
         return self.out.clone(),[1e3*wall/STEPS,1e3*issue/STEPS,a.elapsed_time(b)/STEPS]
 def text(n):
-    """Real prose from this folder's README, repeated to length."""
+    """Real prose from RESEARCH.md, repeated to length."""
     tok=AutoTokenizer.from_pretrained(root,local_files_only=True)
-    ids=tok(Path('README.md').read_text(encoding='utf-8')).input_ids
+    ids=tok(Path('RESEARCH.md').read_text(encoding='utf-8')).input_ids
     return t.tensor([(ids*(n//len(ids)+1))[:n]],device='cuda')
 def dfloat11(path):
     from dfloat11 import DFloat11Model
